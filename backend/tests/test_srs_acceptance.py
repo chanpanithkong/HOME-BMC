@@ -313,3 +313,22 @@ async def test_enterprise_upgrades_2fa_fulltext_dedup_activity(client: AsyncClie
     r_dis = await client.post("/api/v1/auth/2fa/disable", json={"code": pyotp.TOTP(secret).now()}, headers=headers)
     assert r_dis.status_code == 200 and r_dis.json()["totp_enabled"] is False
 
+
+@pytest.mark.asyncio
+async def test_download_file_with_khmer_name(client: AsyncClient):
+    from urllib.parse import quote
+
+    headers, _ = await _login(client, "member@home.bmc.local", "Member@HomeBMC2026!")
+    name = "របាយការណ៍.txt"
+    r = await client.post("/api/v1/uploads/direct", headers=headers, files={"file": (name, "សួស្តី".encode(), "text/plain")})
+    assert r.status_code == 201, r.text
+    node_id = r.json()["id"]
+    r = await client.get(f"/api/v1/nodes/{node_id}/download", headers=headers)
+    assert r.status_code == 200
+    assert r.headers["content-disposition"] == f"attachment; filename*=UTF-8''{quote(name)}"
+    version_id = (await client.get(f"/api/v1/nodes/{node_id}/versions", headers=headers)).json()["items"][0]["id"]
+    r = await client.get(f"/api/v1/nodes/{node_id}/versions/{version_id}/download", headers=headers)
+    assert r.status_code == 200
+    token = (await client.post(f"/api/v1/nodes/{node_id}/links", headers=headers, json={})).json()["token"]
+    r = await client.get(f"/api/v1/share/{token}/download")
+    assert r.status_code == 200

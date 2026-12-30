@@ -4,11 +4,14 @@ import { useEffect, useState } from "react";
 import { useParams } from "next/navigation";
 import { Download, FileText, Lock } from "lucide-react";
 import { API_BASE, formatBytes } from "@/lib/api";
-import { getSavedLocale, Locale, tr } from "@/lib/i18n";
+import { getSavedLocale, Locale, saveLocale, tr } from "@/lib/i18n";
+import { LanguageSwitcher } from "@/components/language-switcher";
+import { inputCls, primaryBtn } from "@/components/modal";
 
 interface SharedMeta {
   requires_password?: boolean;
   name: string;
+  node_type?: string;
   mime_type?: string;
   size_bytes?: number;
   permission_level: string;
@@ -52,14 +55,17 @@ export default function ShareLinkPage() {
   }
 
   return (
-    <div className="flex min-h-screen items-center justify-center bg-bg p-4 text-fg">
-      <div className="w-full max-w-md rounded-2xl border border-border bg-card p-6 shadow-sm">
+    <div className="flex min-h-screen items-center justify-center bg-sidebar p-4 text-fg">
+      <div className="absolute right-4 top-4">
+        <LanguageSwitcher locale={locale} onChange={(l) => { setLocale(l); saveLocale(l); }} />
+      </div>
+      <div className="w-full max-w-md rounded-xl border border-border bg-card p-6 shadow-xl">
         <div className="mb-4 flex items-center gap-3">
-          <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-accent text-primary">
+          <div className="grid h-10 w-10 shrink-0 place-items-center rounded-xl bg-gradient-to-br from-primary to-primary/75 text-primary-fg shadow-sm">
             <FileText className="h-5 w-5" />
           </div>
           <div>
-            <h1 className="font-bold text-fg khmer-safe">{tr("Shared Link", locale)}</h1>
+            <h1 className="font-semibold text-fg khmer-safe">{tr("Shared Link", locale)}</h1>
             <p className="text-xs text-fg-muted">{meta?.name || "HOME-BMC"}</p>
           </div>
         </div>
@@ -70,31 +76,34 @@ export default function ShareLinkPage() {
           <form onSubmit={onUnlock} className="space-y-3">
             <label className="block text-sm font-medium khmer-safe">{tr("Enter password to unlock", locale)}</label>
             <div className="relative">
-              <Lock className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-fg-muted" />
+              <Lock className="pointer-events-none absolute left-3 top-3 h-4 w-4 text-fg-muted" />
               <input
                 type="password"
                 required
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
-                className="h-10 w-full rounded-lg border border-border bg-bg pl-9 pr-3 text-sm"
+                className={`${inputCls} pl-9`}
               />
             </div>
-            <button type="submit" className="h-10 w-full rounded-lg bg-primary text-sm font-semibold text-primary-fg">
+            <button type="submit" className={`${primaryBtn} !h-10 w-full`}>
               {tr("Unlock", locale)}
             </button>
           </form>
         ) : meta ? (
           <div className="space-y-4">
             <div className="rounded-xl bg-muted/60 p-3 text-xs space-y-1">
-              <p><strong>File:</strong> {meta.name}</p>
-              <p><strong>Type:</strong> {meta.mime_type || "file"}</p>
-              <p><strong>Size:</strong> {formatBytes(meta.size_bytes || 0)}</p>
-              <p><strong>Access:</strong> {meta.permission_level}</p>
+              <p><strong>{tr("File", locale)}:</strong> {meta.name}</p>
+              <p><strong>{tr("Type", locale)}:</strong> {meta.mime_type || "file"}</p>
+              <p><strong>{tr("Size", locale)}:</strong> {formatBytes(meta.size_bytes || 0)}</p>
+              <p><strong>{tr("Access", locale)}:</strong> {tr(meta.permission_level.charAt(0).toUpperCase() + meta.permission_level.slice(1), locale)}</p>
             </div>
-            {meta.allow_download && (
+            {(!meta.allow_download || meta.node_type === "folder") && (
+              <p className="text-sm text-fg-muted khmer-safe">{tr("Download is not available for this link.", locale)}</p>
+            )}
+            {meta.allow_download && meta.node_type !== "folder" && (
               <a
                 href={`${API_BASE}/share/${params.token}/download${unlockedPw ? `?password=${encodeURIComponent(unlockedPw)}` : ""}`}
-                className="flex h-10 w-full items-center justify-center gap-2 rounded-lg bg-primary text-sm font-semibold text-primary-fg"
+                className={`${primaryBtn} !h-10 w-full`}
               >
                 <Download className="h-4 w-4" />
                 {tr("Download", locale)}

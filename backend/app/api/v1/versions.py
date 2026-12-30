@@ -13,6 +13,7 @@ from app.core.database import get_db
 from app.core.deps import get_current_user
 from app.core.i18n import localized_error
 from app.core.rbac import ACL_RANK, resolve_node_acl
+from app.core.security import content_disposition
 from app.models.models import FileVersion, Node, User
 from app.services.audit_service import write_audit
 from app.services.storage_service import storage_service
@@ -77,7 +78,7 @@ async def download_version(
     return Response(
         content=data,
         media_type=node.mime_type,
-        headers={"Content-Disposition": f'attachment; filename="v{ver.version_number}_{node.name}"'},
+        headers={"Content-Disposition": content_disposition(f"v{ver.version_number}_{node.name}")},
     )
 
 

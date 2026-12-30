@@ -2,9 +2,11 @@
 
 import { useEffect, useState } from "react";
 import { useParams, useRouter } from "next/navigation";
-import { ArrowLeft, Save, Users } from "lucide-react";
-import { apiFetch } from "@/lib/api";
+import { ArrowLeft, Save, Share2, Users } from "lucide-react";
+import { apiFetch, DriveNode } from "@/lib/api";
 import { getSavedLocale, Locale, tr } from "@/lib/i18n";
+import { Badge, primaryBtn, smallBtn, Toast } from "@/components/modal";
+import { ShareModal } from "@/components/share-modal";
 
 declare global {
   interface Window {
@@ -16,7 +18,7 @@ declare global {
 
 interface OfficeConfigResponse {
   config: {
-    document: { title: string; fileType: string };
+    document: { title: string; fileType: string; permissions: { edit: boolean } };
     editorConfig: { mode: string };
     token: string;
   };
@@ -32,8 +34,18 @@ export default function OfficeEditorPage() {
   const router = useRouter();
   const [locale, setLocale] = useState<Locale>("en");
   const [meta, setMeta] = useState<OfficeConfigResponse | null>(null);
-  const [status, setStatus] = useState<string>("Loading ONLYOFFICE Document Server...");
+  const [status, setStatus] = useState<string>("Loading the editor...");
   const [saving, setSaving] = useState(false);
+  const [node, setNode] = useState<DriveNode | null>(null);
+  const [role, setRole] = useState("");
+  const [sharing, setSharing] = useState(false);
+  const [toast, setToast] = useState<string | null>(null);
+
+  const t = (s: string) => tr(s, locale);
+  const notify = (msg: string) => {
+    setToast(msg);
+    setTimeout(() => setToast(null), 4000);
+  };
 
   useEffect(() => {
     const loc = getSavedLocale();
@@ -45,6 +57,8 @@ export default function OfficeEditorPage() {
         const res = await apiFetch<OfficeConfigResponse>(`/office/${params.nodeId}/config?locale=${loc}`);
         if (destroyed) return;
         setMeta(res);
+        apiFetch<DriveNode>(`/nodes/${params.nodeId}`).then(setNode).catch(() => {});
+        apiFetch<{ role: string }>("/auth/me").then((me) => setRole(me.role)).catch(() => {});
 
         const scriptUrl = `${res.onlyoffice_public_url}/web-apps/apps/api/documents/api.js`;
         const script = document.createElement("script");
@@ -60,11 +74,11 @@ export default function OfficeEditorPage() {
           });
         };
         script.onerror = () => {
-          setStatus("ONLYOFFICE Document Server is starting or unreachable at " + scriptUrl);
+          setStatus("The editor is starting or cannot be reached. Try again in a minute.");
         };
         document.body.appendChild(script);
       } catch (err) {
-        setStatus(err instanceof Error ? err.message : "Failed to initialize editor");
+        setStatus(err instanceof Error ? err.message : "The editor could not be opened");
       }
     }
     init();
@@ -76,7 +90,12 @@ export default function OfficeEditorPage() {
   async function handleForceSave() {
     setSaving(true);
     try {
-      await apiFetch(`/office/${params.nodeId}/forcesave`, { method: "POST" });
+      const res = await apiFetch<{ status: string; onlyoffice_response?: { error: number } }>(`/office/${params.nodeId}/forcesave`, { method: "POST" });
+      // ONLYOFFICE answers 0 = saving, 4 = nothing changed since the last save
+      const code = res.onlyoffice_response?.error;
+      notify(t(code === 0 ? "Snapshot saved" : code === 4 ? "No changes to save" : "The snapshot was not saved. Your work is saved when you close the document."));
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err));
     } finally {
       setSaving(false);
     }
@@ -89,44 +108,57 @@ export default function OfficeEditorPage() {
           <button
             type="button"
             onClick={() => router.push("/")}
-            className="flex items-center gap-1.5 rounded-lg border border-border px-2.5 py-1 text-xs font-medium hover:bg-muted whitespace-nowrap shrink-0"
+            className={`${smallBtn} shrink-0`}
           >
             <ArrowLeft className="h-3.5 w-3.5" />
             {tr("Back to Drive", locale)}
           </button>
-          <span className="truncate text-sm font-semibold text-fg">{meta?.config.document.title || "Document Editor"}</span>
+          <span className="truncate text-sm font-semibold text-fg">{meta?.config.document.title || t("Document Editor")}</span>
           {meta?.ce_limit_reached && (
-            <span className="rounded bg-warning-soft px-2 py-0.5 text-xs font-semibold text-warning whitespace-nowrap">
-              CE 20-Session Cap (View Only)
-            </span>
+            <Badge tone="warning">{t("Editor limit reached: view only")}</Badge>
+          )}
+          {meta?.ce_limit_warning && !meta.ce_limit_reached && (
+            <Badge tone="warning">{t("Few editing places left")}</Badge>
           )}
         </div>
         <div className="flex items-center gap-2 shrink-0">
           {meta && (
-            <span className="flex items-center gap-1.5 rounded-lg bg-muted px-2.5 py-1 text-xs text-fg-muted tabular-nums">
+            <span aria-label={t("People editing now")} className="flex h-8 items-center gap-1.5 rounded-full border border-border bg-muted/40 px-3 text-xs text-fg-muted tabular-nums">
               <Users className="h-3.5 w-3.5" />
               {meta.active_connections} / {meta.max_connections}
             </span>
           )}
-          <button
-            type="button"
-            disabled={saving}
-            onClick={handleForceSave}
-            className="flex h-8 items-center gap-1.5 rounded-lg bg-primary px-3 text-xs font-semibold text-primary-fg hover:opacity-95 disabled:opacity-60 whitespace-nowrap"
-          >
-            <Save className="h-3.5 w-3.5" />
-            {tr("Save Snapshot Now", locale)}
-          </button>
+          {node?.effective_role === "owner" && (
+            <button type="button" onClick={() => setSharing(true)} className={smallBtn}>
+              <Share2 className="h-3.5 w-3.5" />
+              {t("Share")}
+            </button>
+          )}
+          {meta?.config.document.permissions.edit && (
+            <button
+              type="button"
+              disabled={saving}
+              onClick={handleForceSave}
+              className={`${primaryBtn} !h-8 !text-xs`}
+            >
+              <Save className="h-3.5 w-3.5" />
+              {tr("Save Snapshot Now", locale)}
+            </button>
+          )}
         </div>
       </header>
       <div className="relative flex-1">
         {status && (
           <div className="absolute inset-0 z-10 flex items-center justify-center bg-bg/90 p-6 text-center text-sm text-fg-muted">
-            {status}
+            {t(status)}
           </div>
         )}
         <div id="onlyoffice-editor-mount" className="h-full w-full" />
       </div>
+      {sharing && node && <ShareModal node={node} role={role} locale={locale} onClose={() => setSharing(false)} notify={notify} />}
+      {toast && (
+        <Toast>{toast}</Toast>
+      )}
     </div>
   );
 }

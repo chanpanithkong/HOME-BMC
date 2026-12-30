@@ -12,6 +12,7 @@ export function getSavedLocale(): Locale {
 export function saveLocale(loc: Locale): void {
   if (typeof window === "undefined") return;
   localStorage.setItem(LOCALE_KEY, loc);
+  document.documentElement.lang = loc;
   document.cookie = `${LOCALE_KEY}=${loc}; path=/; max-age=31536000`;
 }
 

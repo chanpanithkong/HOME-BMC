@@ -8,7 +8,7 @@ import time
 import uuid
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 import jwt
 import pyotp
@@ -348,3 +348,8 @@ def scan_bytes_clamav(data: bytes) -> tuple[bool, str]:
         # Fail open with diagnostic status if clamd container is still warming up
         return True, "CLAMD_UNREACHABLE"
 
+
+def content_disposition(filename: str, disposition: str = "attachment") -> str:
+    """Build a Content-Disposition value for any filename; headers are Latin-1, so Khmer names need RFC 5987 encoding."""
+    kind = "inline" if disposition == "inline" else "attachment"
+    return f"{kind}; filename*=UTF-8''{quote(filename, safe='')}"

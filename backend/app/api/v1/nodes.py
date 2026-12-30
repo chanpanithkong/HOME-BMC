@@ -18,7 +18,7 @@ from app.core.database import get_db
 from app.core.deps import get_current_user
 from app.core.i18n import localized_error
 from app.core.rbac import ACL_RANK, resolve_node_acl
-from app.core.security import scan_bytes_clamav, validate_magic_bytes
+from app.core.security import content_disposition, scan_bytes_clamav, validate_magic_bytes
 from app.models.models import AuditLog, FileVersion, GroupMember, Node, Permission, User, UserFavorite
 from app.services.audit_service import write_audit
 from app.services.storage_service import (
@@ -805,7 +805,7 @@ async def download_node(
     # Force attachment for untrusted HTML/SVG (SEC-007)
     safe_disp = "attachment" if node.mime_type in ("text/html", "image/svg+xml") else disposition
     headers = {
-        "Content-Disposition": f'{safe_disp}; filename="{node.name}"',
+        "Content-Disposition": content_disposition(node.name, safe_disp),
         "Accept-Ranges": "bytes",
         "X-Content-Type-Options": "nosniff",
     }

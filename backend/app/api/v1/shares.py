@@ -12,7 +12,7 @@ from app.core.config import get_settings
 from app.core.database import get_db
 from app.core.deps import get_current_user
 from app.core.i18n import localized_error
-from app.core.security import check_rate_limit, generate_secure_token, hash_password, verify_password
+from app.core.security import check_rate_limit, content_disposition, generate_secure_token, hash_password, verify_password
 from app.models.models import FileVersion, Group, Node, Permission, ShareLink, User
 from app.services.audit_service import write_audit
 from app.services.storage_service import storage_service
@@ -305,5 +305,5 @@ async def download_shared_file(token: str, request: Request, password: str | Non
     return Response(
         content=data,
         media_type=node.mime_type,
-        headers={"Content-Disposition": f'attachment; filename="{node.name}"', "X-Content-Type-Options": "nosniff"},
+        headers={"Content-Disposition": content_disposition(node.name), "X-Content-Type-Options": "nosniff"},
     )
