@@ -163,6 +163,7 @@ async def list_users(
             "storage_used_bytes": u.storage_used_bytes,
             "quota_percent": pct,
             "is_active": u.is_active,
+            "totp_enabled": u.totp_enabled,
             "auth_provider": u.auth_provider,
             "created_at": u.created_at.isoformat(),
         })
@@ -434,6 +435,12 @@ async def admin_service_health(
                 "status": "UP" if backup_files else "PENDING",
                 "latency_ms": 0,
                 "detail": f"Latest: {backup_files[0]}" if backup_files else "Waiting for first scheduled dump",
+            },
+            {
+                "name": "ClamAV Scanner",
+                "status": "UP" if settings.CLAMAV_ENABLED else "OPTIONAL_OFF",
+                "latency_ms": 0,
+                "detail": f"{settings.CLAMAV_HOST}:{settings.CLAMAV_PORT}" if settings.CLAMAV_ENABLED else "Enable via --profile security & CLAMAV_ENABLED=true",
             },
         ],
         "active_office_connections": active_office_connection_count(),

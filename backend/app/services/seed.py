@@ -21,7 +21,7 @@ from app.models.models import (
     User,
     UserFavorite,
 )
-from app.services.storage_service import create_blank_ooxml, storage_service
+from app.services.storage_service import create_blank_ooxml, extract_searchable_text, storage_service
 
 
 async def seed_database(db: AsyncSession) -> None:
@@ -117,6 +117,7 @@ async def seed_database(db: AsyncSession) -> None:
             mime_type=mime,
             size_bytes=len(data),
             current_version_id=ver_id,
+            content_text=extract_searchable_text(name, data),
         )
         ver = FileVersion(
             id=ver_id,

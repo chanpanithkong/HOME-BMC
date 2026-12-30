@@ -379,6 +379,9 @@ export default function AdminConsolePage() {
                           <span className={`rounded px-2 py-0.5 text-xs font-semibold ${u.is_active ? "bg-success-soft text-success" : "bg-danger-soft text-danger"}`}>
                             {u.is_active ? "Active" : "Suspended"}
                           </span>
+                          {u.totp_enabled && (
+                            <span className="ml-1.5 rounded bg-info-soft px-1.5 py-0.5 text-[10px] font-bold text-info">2FA</span>
+                          )}
                         </td>
                         <td className="px-4 py-3 text-right">
                           <button

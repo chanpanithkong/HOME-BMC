@@ -11,6 +11,7 @@ export interface UserProfile {
   storage_quota_bytes: number;
   storage_used_bytes: number;
   quota_percent: number;
+  totp_enabled?: boolean;
 }
 
 export interface DriveNode {
@@ -28,6 +29,7 @@ export interface DriveNode {
   effective_role: string;
   has_thumbnail: boolean;
   deleted_at: string | null;
+  snippet?: string;
   created_at: string;
   updated_at: string;
 }

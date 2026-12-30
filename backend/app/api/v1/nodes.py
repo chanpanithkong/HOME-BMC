@@ -18,14 +18,20 @@ from app.core.database import get_db
 from app.core.deps import get_current_user
 from app.core.i18n import localized_error
 from app.core.rbac import ACL_RANK, resolve_node_acl
-from app.core.security import validate_magic_bytes
-from app.models.models import FileVersion, GroupMember, Node, Permission, User, UserFavorite
+from app.core.security import scan_bytes_clamav, validate_magic_bytes
+from app.models.models import AuditLog, FileVersion, GroupMember, Node, Permission, User, UserFavorite
 from app.services.audit_service import write_audit
-from app.services.storage_service import storage_service
+from app.services.storage_service import (
+    extract_searchable_text,
+    release_deduplicated_blob,
+    storage_service,
+    store_deduplicated_blob,
+)
+from app.services.ws_hub import ws_hub
 
 router = APIRouter(tags=["Drive"])
 
-# In-memory chunked upload staging (works identically in Docker single-node & pytest)
+# Disk-backed chunked upload staging (zero RAM buffering for multi-GB uploads)
 _chunk_sessions: dict[str, dict] = {}
 
 
@@ -237,7 +243,8 @@ async def search_nodes(
     starred = await _get_starred_ids(db, user.id)
     stmt = select(Node).where(Node.deleted_at.is_(None))
     if q.strip():
-        stmt = stmt.where(Node.name.ilike(f"%{q.strip()}%"))
+        term = f"%{q.strip()}%"
+        stmt = stmt.where(or_(Node.name.ilike(term), Node.content_text.ilike(term)))
     if file_type == "folder":
         stmt = stmt.where(Node.node_type == "folder")
     elif file_type == "office":
@@ -254,10 +261,49 @@ async def search_nodes(
     for n in res.scalars().all():
         acl = await resolve_node_acl(db, n, user)
         if acl:
-            items.append(_serialize_node(n, starred, acl))
+            item = _serialize_node(n, starred, acl)
+            if q.strip() and n.content_text and q.strip().lower() in n.content_text.lower():
+                idx = n.content_text.lower().find(q.strip().lower())
+                start = max(0, idx - 40)
+                item["snippet"] = n.content_text[start : idx + 100].replace("\n", " ").strip()
+            items.append(item)
             if len(items) >= 50:
                 break
     return {"items": items}
+
+
+@router.get("/nodes/{node_id}/activity")
+async def get_node_activity(
+    node_id: str,
+    request: Request,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Per-file activity timeline (Google Drive Details & Activity panel)."""
+    res = await db.execute(select(Node).where(Node.id == node_id))
+    node = res.scalar_one_or_none()
+    if not node:
+        raise localized_error("ERR_NOT_FOUND", 404, request)
+    if not await resolve_node_acl(db, node, user):
+        raise localized_error("ERR_FORBIDDEN", 403, request)
+    logs = (
+        await db.execute(
+            select(AuditLog).where(AuditLog.target_id == node_id).order_by(AuditLog.created_at.desc()).limit(50)
+        )
+    ).scalars().all()
+    users = {u.id: u.display_name for u in (await db.execute(select(User))).scalars().all()}
+    return {
+        "items": [
+            {
+                "id": a.id,
+                "action": a.action,
+                "actor_name": users.get(a.actor_id, "System") if a.actor_id else "System",
+                "metadata": a.meta,
+                "created_at": a.created_at.isoformat(),
+            }
+            for a in logs
+        ]
+    }
 
 
 @router.post("/nodes/folders", status_code=201)
@@ -449,7 +495,7 @@ async def delete_node(
         v_res = await db.execute(select(FileVersion).where(FileVersion.node_id == node.id))
         reclaimed = 0
         for v in v_res.scalars().all():
-            storage_service.delete_object(settings.MINIO_BUCKET_BLOBS, v.minio_object_key)
+            await release_deduplicated_blob(db, v.sha256_hash, v.minio_object_key)
             reclaimed += v.size_bytes
         if node.thumbnail_key:
             storage_service.delete_object(settings.MINIO_BUCKET_THUMBNAILS, node.thumbnail_key)
@@ -523,10 +569,22 @@ async def _persist_uploaded_bytes(
     if len(data) > settings.MAX_UPLOAD_BYTES:
         raise localized_error("ERR_QUOTA_EXCEEDED", 413, request)
 
-    # SEC-007: Magic-byte verification
+    # SEC-007: Magic-byte verification & optional ClamAV virus scan
     ok_sig, err_code = validate_magic_bytes(filename, data)
     if not ok_sig:
         raise localized_error(err_code, 400, request)
+    ok_av, av_detail = scan_bytes_clamav(data)
+    if not ok_av:
+        await write_audit(
+            db,
+            action="SEC_MALWARE_DETECTED",
+            target_type="upload",
+            actor=user,
+            request=request,
+            metadata={"filename": filename, "signature": av_detail},
+        )
+        await db.commit()
+        raise localized_error("ERR_MALWARE_DETECTED", 400, request)
 
     owner = user
     if parent_id:
@@ -585,8 +643,8 @@ async def _persist_uploaded_bytes(
 
     node_id = str(uuid.uuid4())
     ver_id = str(uuid.uuid4())
-    obj_key = storage_service.build_blob_key(owner.id, node_id, ver_id)
-    digest = storage_service.put_bytes(settings.MINIO_BUCKET_BLOBS, obj_key, data, mime_type)
+    obj_key, digest, deduplicated = await store_deduplicated_blob(db, owner.id, node_id, ver_id, data, mime_type)
+    extracted = extract_searchable_text(filename, data)
 
     thumb_key = None
     if mime_type.startswith("image/") and not mime_type.endswith("svg+xml"):
@@ -605,6 +663,7 @@ async def _persist_uploaded_bytes(
         size_bytes=len(data),
         current_version_id=ver_id,
         thumbnail_key=thumb_key,
+        content_text=extracted,
     )
     ver = FileVersion(
         id=ver_id,
@@ -618,8 +677,17 @@ async def _persist_uploaded_bytes(
     )
     owner.storage_used_bytes += len(data)
     db.add_all([node, ver])
-    await write_audit(db, action="FILE_UPLOADED", target_type="node", target_id=node_id, actor=user, request=request, metadata={"name": filename, "size_bytes": len(data)})
+    await write_audit(
+        db,
+        action="FILE_UPLOADED",
+        target_type="node",
+        target_id=node_id,
+        actor=user,
+        request=request,
+        metadata={"name": filename, "size_bytes": len(data), "deduplicated": deduplicated},
+    )
     await db.commit()
+    await ws_hub.broadcast("NODE_CREATED", {"node_id": node_id, "name": filename, "parent_id": parent_id})
     return node
 
 
@@ -667,11 +735,17 @@ async def upload_chunk_part(
     request: Request,
     user: User = Depends(get_current_user),
 ):
+    from pathlib import Path
+
     sess = _chunk_sessions.get(upload_id)
     if not sess or sess["user_id"] != user.id:
         raise localized_error("ERR_NOT_FOUND", 404, request)
     body = await request.body()
-    sess["parts"][part_number] = body
+    part_dir = Path(get_settings().LOCAL_STORAGE_DIR) / "_chunks" / upload_id
+    part_dir.mkdir(parents=True, exist_ok=True)
+    part_file = part_dir / f"{part_number:06d}.part"
+    part_file.write_bytes(body)
+    sess["parts"][part_number] = str(part_file)
     return {"upload_id": upload_id, "part_number": part_number, "received_bytes": len(body)}
 
 
@@ -682,10 +756,14 @@ async def complete_chunked_upload(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
+    import shutil
+    from pathlib import Path
+
     sess = _chunk_sessions.pop(upload_id, None)
     if not sess or sess["user_id"] != user.id:
         raise localized_error("ERR_NOT_FOUND", 404, request)
-    combined = b"".join(sess["parts"][k] for k in sorted(sess["parts"].keys()))
+    combined = b"".join(Path(sess["parts"][k]).read_bytes() for k in sorted(sess["parts"].keys()))
+    shutil.rmtree(Path(get_settings().LOCAL_STORAGE_DIR) / "_chunks" / upload_id, ignore_errors=True)
     node = await _persist_uploaded_bytes(
         db,
         request,

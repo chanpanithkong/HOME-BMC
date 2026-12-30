@@ -12,6 +12,8 @@ export default function LoginPage() {
   const [locale, setLocale] = useState<Locale>("en");
   const [email, setEmail] = useState("member@home.bmc.local");
   const [password, setPassword] = useState("Member@HomeBMC2026!");
+  const [totpCode, setTotpCode] = useState("");
+  const [needsTotp, setNeedsTotp] = useState(false);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
 
@@ -31,12 +33,16 @@ export default function LoginPage() {
     try {
       const data = await apiFetch<{ access_token: string; user: UserProfile }>("/auth/login", {
         method: "POST",
-        body: JSON.stringify({ email, password }),
+        body: JSON.stringify({ email, password, totp_code: totpCode || undefined }),
       });
       setToken(data.access_token);
       router.replace("/");
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Login failed");
+      const msg = err instanceof Error ? err.message : "Login failed";
+      if (msg.toLowerCase().includes("two-factor") || msg.includes("2FA")) {
+        setNeedsTotp(true);
+      }
+      setError(msg);
     } finally {
       setLoading(false);
     }
@@ -91,6 +97,21 @@ export default function LoginPage() {
               />
             </div>
           </div>
+          {needsTotp && (
+            <div>
+              <label className="mb-1.5 block text-sm font-medium text-fg khmer-safe">{tr("6-Digit Authenticator Code", locale)}</label>
+              <input
+                type="text"
+                inputMode="numeric"
+                maxLength={6}
+                required
+                value={totpCode}
+                onChange={(e) => setTotpCode(e.target.value)}
+                placeholder={tr("6-Digit Authenticator Code", locale)}
+                className="h-10 w-full rounded-lg border border-border bg-bg px-3 text-sm tracking-widest text-fg focus:border-primary focus:outline-none"
+              />
+            </div>
+          )}
           <button
             type="submit"
             disabled={loading}

@@ -3,6 +3,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import {
+  Activity,
+  CheckSquare,
   ChevronRight,
   Clock,
   Copy,
@@ -13,6 +15,7 @@ import {
   FileText,
   Folder,
   FolderPlus,
+  FolderUp,
   Grid,
   HardDrive,
   History,
@@ -22,11 +25,14 @@ import {
   LogOut,
   Moon,
   PanelLeft,
+  Pencil,
   Plus,
   Presentation,
   RotateCcw,
   Search,
   Share2,
+  ShieldCheck,
+  Square,
   Star,
   Sun,
   Trash2,
@@ -52,6 +58,13 @@ interface VersionItem {
   created_at: string;
 }
 
+interface ActivityItem {
+  id: number;
+  action: string;
+  actor_name: string;
+  created_at: string;
+}
+
 interface ShareInfo {
   permissions: { id: string; grantee_name: string; grantee_email?: string; permission_level: string }[];
   links: { id: string; token: string; permission_level: string; has_password: boolean; access_count: number; expires_at?: string }[];
@@ -60,6 +73,7 @@ interface ShareInfo {
 export default function DriveWorkspacePage() {
   const router = useRouter();
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const folderInputRef = useRef<HTMLInputElement>(null);
 
   const [locale, setLocale] = useState<Locale>("en");
   const [dark, setDark] = useState(false);
@@ -75,14 +89,21 @@ export default function DriveWorkspacePage() {
   const [typeFilter, setTypeFilter] = useState("");
   const [newMenuOpen, setNewMenuOpen] = useState(false);
   const [dragging, setDragging] = useState(false);
+  const [dragNodeId, setDragNodeId] = useState<string | null>(null);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; node: DriveNode } | null>(null);
   const [uploadProgress, setUploadProgress] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
 
   // Modals / Drawers
   const [createModal, setCreateModal] = useState<null | "folder" | "docx" | "xlsx" | "pptx">(null);
   const [newName, setNewName] = useState("");
+  const [renameNode, setRenameNode] = useState<DriveNode | null>(null);
+  const [renameText, setRenameText] = useState("");
   const [versionNode, setVersionNode] = useState<DriveNode | null>(null);
+  const [drawerTab, setDrawerTab] = useState<"versions" | "activity">("versions");
   const [versions, setVersions] = useState<VersionItem[]>([]);
+  const [activities, setActivities] = useState<ActivityItem[]>([]);
   const [shareNode, setShareNode] = useState<DriveNode | null>(null);
   const [shareInfo, setShareInfo] = useState<ShareInfo | null>(null);
   const [shareEmail, setShareEmail] = useState("");
@@ -90,6 +111,10 @@ export default function DriveWorkspacePage() {
   const [linkPassword, setLinkPassword] = useState("");
   const [previewNode, setPreviewNode] = useState<DriveNode | null>(null);
   const [previewText, setPreviewText] = useState<string>("");
+  const [twoFaOpen, setTwoFaOpen] = useState(false);
+  const [totpSecret, setTotpSecret] = useState("");
+  const [totpUri, setTotpUri] = useState("");
+  const [totpCode, setTotpCode] = useState("");
 
   const notify = (msg: string) => {
     setToast(msg);
@@ -127,6 +152,7 @@ export default function DriveWorkspacePage() {
         setNodes(res.items);
         setBreadcrumbs(res.breadcrumbs || []);
       }
+      setSelectedIds(new Set());
     } catch (err) {
       notify(err instanceof Error ? err.message : "Failed to load files");
     } finally {
@@ -141,6 +167,39 @@ export default function DriveWorkspacePage() {
   useEffect(() => {
     if (user) loadNodes();
   }, [user, loadNodes]);
+
+  // Live WebSocket notifications for real-time Drive updates
+  useEffect(() => {
+    if (!user || typeof window === "undefined") return;
+    const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+    const ws = new WebSocket(`${proto}//${window.location.host}/ws/notifications`);
+    ws.onmessage = () => {
+      loadNodes();
+    };
+    return () => ws.close();
+  }, [user, loadNodes]);
+
+  // Close right-click menu on click / Escape; F2 shortcut for renaming single selected node
+  useEffect(() => {
+    const closeCtx = () => setCtxMenu(null);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setCtxMenu(null);
+      if (e.key === "F2" && selectedIds.size === 1) {
+        const id = Array.from(selectedIds)[0];
+        const target = nodes.find((n) => n.id === id);
+        if (target) {
+          setRenameNode(target);
+          setRenameText(target.name);
+        }
+      }
+    };
+    document.addEventListener("click", closeCtx);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("click", closeCtx);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [selectedIds, nodes]);
 
   const handleLocaleChange = async (l: Locale) => {
     setLocale(l);
@@ -169,7 +228,6 @@ export default function DriveWorkspacePage() {
       try {
         setUploadProgress(`Uploading ${file.name}...`);
         if (file.size > 10 * 1024 * 1024) {
-          // Chunked upload for large files (>10 MB)
           const init = await apiFetch<{ upload_id: string; chunk_size_bytes: number }>("/uploads/init", {
             method: "POST",
             body: JSON.stringify({
@@ -237,16 +295,81 @@ export default function DriveWorkspacePage() {
     }
   }
 
-  async function openVersions(node: DriveNode) {
+  async function handleRenameSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    if (!renameNode || !renameText.trim()) return;
+    try {
+      await apiFetch(`/nodes/${renameNode.id}`, {
+        method: "PATCH",
+        body: JSON.stringify({ name: renameText.trim() }),
+      });
+      setRenameNode(null);
+      notify("Renamed");
+      loadNodes();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : "Rename failed");
+    }
+  }
+
+  async function handleDropMove(targetFolderId: string) {
+    if (!dragNodeId || dragNodeId === targetFolderId) return;
+    try {
+      await apiFetch(`/nodes/${dragNodeId}`, {
+        method: "PATCH",
+        body: JSON.stringify({ parent_id: targetFolderId }),
+      });
+      notify("Moved item");
+      loadNodes();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : "Move failed");
+    } finally {
+      setDragNodeId(null);
+    }
+  }
+
+  async function handleBulkZip() {
+    const ids = Array.from(selectedIds);
+    if (!ids.length) return;
+    const res = await fetch(`${API_BASE}/nodes/bulk/zip`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${getToken() || ""}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ node_ids: ids }),
+    });
+    if (!res.ok) return;
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "home-bmc-archive.zip";
+    a.click();
+    URL.revokeObjectURL(url);
+  }
+
+  async function handleBulkTrash() {
+    for (const id of Array.from(selectedIds)) {
+      await apiFetch(`/nodes/${id}`, { method: "DELETE" }).catch(() => {});
+    }
+    notify(`Moved ${selectedIds.size} items to Trash`);
+    loadNodes();
+  }
+
+  async function openVersions(node: DriveNode, initialTab: "versions" | "activity" = "versions") {
     setVersionNode(node);
-    const res = await apiFetch<{ items: VersionItem[] }>(`/nodes/${node.id}/versions`);
-    setVersions(res.items);
+    setDrawerTab(initialTab);
+    if (node.node_type === "file") {
+      const res = await apiFetch<{ items: VersionItem[] }>(`/nodes/${node.id}/versions`).catch(() => ({ items: [] }));
+      setVersions(res.items);
+    } else {
+      setVersions([]);
+    }
+    const act = await apiFetch<{ items: ActivityItem[] }>(`/nodes/${node.id}/activity`).catch(() => ({ items: [] }));
+    setActivities(act.items);
   }
 
   async function restoreVersion(nodeId: string, versionId: string) {
     await apiFetch(`/nodes/${nodeId}/versions/${versionId}/restore`, { method: "POST" });
     notify("Version restored as new latest revision");
-    if (versionNode) openVersions(versionNode);
+    if (versionNode) openVersions(versionNode, "versions");
     loadNodes();
   }
 
@@ -305,6 +428,42 @@ export default function DriveWorkspacePage() {
     }
   }
 
+  async function open2faModal() {
+    setTwoFaOpen(true);
+    setTotpCode("");
+    if (!user?.totp_enabled) {
+      const res = await apiFetch<{ secret: string; otpauth_uri: string }>("/auth/2fa/setup", { method: "POST" });
+      setTotpSecret(res.secret);
+      setTotpUri(res.otpauth_uri);
+    }
+  }
+
+  async function handleToggle2fa(e: React.FormEvent) {
+    e.preventDefault();
+    try {
+      if (user?.totp_enabled) {
+        await apiFetch("/auth/2fa/disable", { method: "POST", body: JSON.stringify({ code: totpCode }) });
+        notify("2FA disabled");
+      } else {
+        await apiFetch("/auth/2fa/enable", { method: "POST", body: JSON.stringify({ code: totpCode }) });
+        notify("2FA enabled");
+      }
+      setTwoFaOpen(false);
+      loadUser();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : "2FA verification failed");
+    }
+  }
+
+  const toggleSelect = (id: string) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
   function fileIcon(node: DriveNode) {
     if (node.node_type === "folder") return <Folder className="h-5 w-5 text-primary" />;
     if (node.extension === "docx") return <FileText className="h-5 w-5 text-info" />;
@@ -321,15 +480,30 @@ export default function DriveWorkspacePage() {
   return (
     <div
       className="flex h-screen overflow-hidden bg-bg text-fg"
-      onDragOver={(e) => { e.preventDefault(); setDragging(true); }}
+      onDragOver={(e) => {
+        if (e.dataTransfer.types.includes("Files")) {
+          e.preventDefault();
+          setDragging(true);
+        }
+      }}
       onDragLeave={() => setDragging(false)}
       onDrop={(e) => {
-        e.preventDefault();
-        setDragging(false);
-        handleUploadFiles(e.dataTransfer.files);
+        if (e.dataTransfer.files?.length) {
+          e.preventDefault();
+          setDragging(false);
+          handleUploadFiles(e.dataTransfer.files);
+        }
       }}
     >
       <input ref={fileInputRef} type="file" multiple className="hidden" onChange={(e) => handleUploadFiles(e.target.files)} />
+      <input
+        ref={folderInputRef}
+        type="file"
+        multiple
+        className="hidden"
+        {...({ webkitdirectory: "", directory: "" } as Record<string, string>)}
+        onChange={(e) => handleUploadFiles(e.target.files)}
+      />
 
       {/* Sticky 100vh Collapsible Sidebar */}
       <aside className={`flex h-screen flex-col border-r border-border bg-card transition-all ${collapsed ? "w-16" : "w-64"} shrink-0`}>
@@ -359,6 +533,14 @@ export default function DriveWorkspacePage() {
               >
                 <Upload className="h-4 w-4 text-primary" />
                 <span className="khmer-safe">{tr("Upload File", locale)}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => { setNewMenuOpen(false); folderInputRef.current?.click(); }}
+                className="flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-sm hover:bg-muted"
+              >
+                <FolderUp className="h-4 w-4 text-primary" />
+                <span className="khmer-safe">{tr("Upload Folder", locale)}</span>
               </button>
               <button
                 type="button"
@@ -455,11 +637,21 @@ export default function DriveWorkspacePage() {
             <div className="flex items-center justify-between rounded-lg bg-muted/60 px-2.5 py-2">
               <div className="min-w-0">
                 <p className="truncate text-xs font-semibold text-fg">{user.display_name}</p>
-                <p className="truncate text-[11px] text-fg-muted">{user.role}</p>
+                <p className="truncate text-[11px] text-fg-muted">{user.role}{user.totp_enabled ? " • 2FA" : ""}</p>
               </div>
-              <button type="button" onClick={handleLogout} title={tr("Sign Out", locale)} className="rounded p-1.5 text-fg-muted hover:bg-card hover:text-danger">
-                <LogOut className="h-4 w-4" />
-              </button>
+              <div className="flex items-center gap-0.5">
+                <button
+                  type="button"
+                  onClick={open2faModal}
+                  title={tr("Two-Factor Auth (2FA)", locale)}
+                  className={`rounded p-1.5 hover:bg-card ${user.totp_enabled ? "text-success" : "text-fg-muted hover:text-primary"}`}
+                >
+                  <ShieldCheck className="h-4 w-4" />
+                </button>
+                <button type="button" onClick={handleLogout} title={tr("Sign Out", locale)} className="rounded p-1.5 text-fg-muted hover:bg-card hover:text-danger">
+                  <LogOut className="h-4 w-4" />
+                </button>
+              </div>
             </div>
           </div>
         )}
@@ -530,28 +722,53 @@ export default function DriveWorkspacePage() {
           </div>
         </header>
 
-        {/* Breadcrumbs & Upload Progress */}
+        {/* Breadcrumbs & Bulk Selection Toolbar */}
         <div className="flex items-center justify-between border-b border-border bg-card/50 px-5 py-2.5 text-sm">
-          <div className="flex items-center gap-1.5 overflow-x-auto whitespace-nowrap">
-            <button
-              type="button"
-              onClick={() => { setParentId(null); setSearchQ(""); }}
-              className="font-semibold text-fg hover:text-primary khmer-safe"
-            >
-              {tr(
-                view === "drive" ? "My Drive" : view === "shared" ? "Shared with Me" : view === "recent" ? "Recent" : view === "starred" ? "Starred" : "Trash",
-                locale
-              )}
-            </button>
-            {breadcrumbs.map((b) => (
-              <span key={b.id} className="flex items-center gap-1.5">
-                <ChevronRight className="h-4 w-4 text-fg-muted" />
-                <button type="button" onClick={() => setParentId(b.id)} className="font-medium text-fg-muted hover:text-primary">
-                  {b.name}
-                </button>
+          {selectedIds.size > 0 ? (
+            <div className="flex items-center gap-3">
+              <span className="rounded-full bg-accent px-2.5 py-0.5 text-xs font-semibold text-primary tabular-nums">
+                {selectedIds.size} {tr("Selected", locale)}
               </span>
-            ))}
-          </div>
+              <button type="button" onClick={handleBulkZip} className="flex items-center gap-1 rounded-lg border border-border bg-card px-2.5 py-1 text-xs font-medium hover:bg-muted">
+                <Download className="h-3.5 w-3.5" />
+                {tr("Download ZIP", locale)}
+              </button>
+              <button type="button" onClick={handleBulkTrash} className="flex items-center gap-1 rounded-lg border border-border bg-card px-2.5 py-1 text-xs font-medium text-danger hover:bg-danger-soft">
+                <Trash2 className="h-3.5 w-3.5" />
+                {tr("Move to Trash", locale)}
+              </button>
+              <button type="button" onClick={() => setSelectedIds(new Set())} className="text-xs text-fg-muted hover:text-fg">
+                {tr("Clear", locale)}
+              </button>
+            </div>
+          ) : (
+            <div className="flex items-center gap-1.5 overflow-x-auto whitespace-nowrap">
+              <button
+                type="button"
+                onClick={() => { setParentId(null); setSearchQ(""); }}
+                className="font-semibold text-fg hover:text-primary khmer-safe"
+              >
+                {tr(
+                  view === "drive" ? "My Drive" : view === "shared" ? "Shared with Me" : view === "recent" ? "Recent" : view === "starred" ? "Starred" : "Trash",
+                  locale
+                )}
+              </button>
+              {breadcrumbs.map((b) => (
+                <span key={b.id} className="flex items-center gap-1.5">
+                  <ChevronRight className="h-4 w-4 text-fg-muted" />
+                  <button
+                    type="button"
+                    onClick={() => setParentId(b.id)}
+                    onDragOver={(e) => { if (dragNodeId) e.preventDefault(); }}
+                    onDrop={() => handleDropMove(b.id)}
+                    className="font-medium text-fg-muted hover:text-primary"
+                  >
+                    {b.name}
+                  </button>
+                </span>
+              ))}
+            </div>
+          )}
           {uploadProgress && <span className="rounded-full bg-info-soft px-3 py-1 text-xs font-semibold text-info">{uploadProgress}</span>}
         </div>
 
@@ -575,7 +792,14 @@ export default function DriveWorkspacePage() {
               {nodes.map((node) => (
                 <div
                   key={node.id}
-                  className="group flex flex-col justify-between rounded-xl border border-border bg-card p-4 hover:border-primary/60 transition-colors"
+                  draggable
+                  onDragStart={() => setDragNodeId(node.id)}
+                  onDragOver={(e) => { if (node.node_type === "folder" && dragNodeId) e.preventDefault(); }}
+                  onDrop={() => { if (node.node_type === "folder") handleDropMove(node.id); }}
+                  onContextMenu={(e) => { e.preventDefault(); setCtxMenu({ x: e.clientX, y: e.clientY, node }); }}
+                  className={`group flex flex-col justify-between rounded-xl border bg-card p-4 transition-colors ${
+                    selectedIds.has(node.id) ? "border-primary bg-accent/30" : "border-border hover:border-primary/60"
+                  }`}
                 >
                   <div
                     className="flex cursor-pointer items-center gap-3"
@@ -589,26 +813,30 @@ export default function DriveWorkspacePage() {
                       </p>
                     </div>
                   </div>
-                  <div className="mt-3 flex items-center justify-end gap-1 border-t border-border pt-2">
-                    <button
-                      type="button"
-                      onClick={async () => { await apiFetch(`/nodes/${node.id}/star`, { method: "POST" }); loadNodes(); }}
-                      className={`rounded p-1.5 hover:bg-muted ${node.is_starred ? "text-warning" : "text-fg-muted"}`}
-                    >
-                      <Star className="h-3.5 w-3.5" fill={node.is_starred ? "currentColor" : "none"} />
+                  {node.snippet && <p className="mt-2 line-clamp-2 text-[11px] text-fg-muted italic">...{node.snippet}...</p>}
+                  <div className="mt-3 flex items-center justify-between border-t border-border pt-2">
+                    <button type="button" onClick={() => toggleSelect(node.id)} className="text-fg-muted hover:text-primary">
+                      {selectedIds.has(node.id) ? <CheckSquare className="h-4 w-4 text-primary" /> : <Square className="h-4 w-4" />}
                     </button>
-                    {node.node_type === "file" && (
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={async () => { await apiFetch(`/nodes/${node.id}/star`, { method: "POST" }); loadNodes(); }}
+                        className={`rounded p-1.5 hover:bg-muted ${node.is_starred ? "text-warning" : "text-fg-muted"}`}
+                      >
+                        <Star className="h-3.5 w-3.5" fill={node.is_starred ? "currentColor" : "none"} />
+                      </button>
                       <button type="button" onClick={() => openShare(node)} className="rounded p-1.5 text-fg-muted hover:bg-muted hover:text-primary">
                         <Share2 className="h-3.5 w-3.5" />
                       </button>
-                    )}
-                    <button
-                      type="button"
-                      onClick={async () => { await apiFetch(`/nodes/${node.id}`, { method: "DELETE" }); loadNodes(); notify("Moved to Trash"); }}
-                      className="rounded p-1.5 text-fg-muted hover:bg-muted hover:text-danger"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </button>
+                      <button
+                        type="button"
+                        onClick={async () => { await apiFetch(`/nodes/${node.id}`, { method: "DELETE" }); loadNodes(); notify("Moved to Trash"); }}
+                        className="rounded p-1.5 text-fg-muted hover:bg-muted hover:text-danger"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
                   </div>
                 </div>
               ))}
@@ -618,7 +846,16 @@ export default function DriveWorkspacePage() {
               <table className="w-full text-left text-sm">
                 <thead className="border-b border-border bg-muted/60 text-xs uppercase text-fg-muted">
                   <tr>
-                    <th className="px-4 py-3 khmer-safe">{tr("Name", locale)}</th>
+                    <th className="w-10 px-3 py-3">
+                      <button
+                        type="button"
+                        onClick={() => setSelectedIds(selectedIds.size === nodes.length ? new Set() : new Set(nodes.map((n) => n.id)))}
+                        className="text-fg-muted hover:text-primary"
+                      >
+                        {selectedIds.size === nodes.length && nodes.length > 0 ? <CheckSquare className="h-4 w-4 text-primary" /> : <Square className="h-4 w-4" />}
+                      </button>
+                    </th>
+                    <th className="px-3 py-3 khmer-safe">{tr("Name", locale)}</th>
                     <th className="px-4 py-3 khmer-safe">{tr("Size", locale)}</th>
                     <th className="px-4 py-3 khmer-safe">{tr("Modified", locale)}</th>
                     <th className="px-4 py-3 text-right khmer-safe">{tr("Actions", locale)}</th>
@@ -626,8 +863,21 @@ export default function DriveWorkspacePage() {
                 </thead>
                 <tbody className="divide-y divide-border">
                   {nodes.map((node) => (
-                    <tr key={node.id} className="hover:bg-muted/40">
-                      <td className="px-4 py-3">
+                    <tr
+                      key={node.id}
+                      draggable
+                      onDragStart={() => setDragNodeId(node.id)}
+                      onDragOver={(e) => { if (node.node_type === "folder" && dragNodeId) e.preventDefault(); }}
+                      onDrop={() => { if (node.node_type === "folder") handleDropMove(node.id); }}
+                      onContextMenu={(e) => { e.preventDefault(); setCtxMenu({ x: e.clientX, y: e.clientY, node }); }}
+                      className={selectedIds.has(node.id) ? "bg-accent/30" : "hover:bg-muted/40"}
+                    >
+                      <td className="px-3 py-3">
+                        <button type="button" onClick={() => toggleSelect(node.id)} className="text-fg-muted hover:text-primary">
+                          {selectedIds.has(node.id) ? <CheckSquare className="h-4 w-4 text-primary" /> : <Square className="h-4 w-4" />}
+                        </button>
+                      </td>
+                      <td className="px-3 py-3">
                         <div className="flex items-center gap-3">
                           <button
                             type="button"
@@ -637,16 +887,21 @@ export default function DriveWorkspacePage() {
                             <Star className="h-4 w-4" fill={node.is_starred ? "currentColor" : "none"} />
                           </button>
                           {fileIcon(node)}
-                          <button
-                            type="button"
-                            onClick={() => (node.node_type === "folder" ? setParentId(node.id) : openPreview(node))}
-                            className="truncate font-medium text-fg hover:text-primary text-left"
-                          >
-                            {node.name}
-                          </button>
-                          {node.is_office && (
-                            <span className="rounded bg-info-soft px-1.5 py-0.5 text-[10px] font-semibold uppercase text-info">ONLYOFFICE</span>
-                          )}
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-2">
+                              <button
+                                type="button"
+                                onClick={() => (node.node_type === "folder" ? setParentId(node.id) : openPreview(node))}
+                                className="truncate font-medium text-fg hover:text-primary text-left"
+                              >
+                                {node.name}
+                              </button>
+                              {node.is_office && (
+                                <span className="rounded bg-info-soft px-1.5 py-0.5 text-[10px] font-semibold uppercase text-info">ONLYOFFICE</span>
+                              )}
+                            </div>
+                            {node.snippet && <p className="truncate max-w-md text-[11px] text-fg-muted italic">...{node.snippet}...</p>}
+                          </div>
                         </div>
                       </td>
                       <td className="px-4 py-3 text-fg-muted tabular-nums">
@@ -678,12 +933,7 @@ export default function DriveWorkspacePage() {
                           ) : (
                             <>
                               {node.is_office && (
-                                <button
-                                  type="button"
-                                  onClick={() => router.push(`/editor/${node.id}`)}
-                                  title={tr("Open in ONLYOFFICE", locale)}
-                                  className="rounded p-1.5 text-primary hover:bg-accent"
-                                >
+                                <button type="button" onClick={() => router.push(`/editor/${node.id}`)} title={tr("Open in ONLYOFFICE", locale)} className="rounded p-1.5 text-primary hover:bg-accent">
                                   <ExternalLink className="h-4 w-4" />
                                 </button>
                               )}
@@ -692,30 +942,14 @@ export default function DriveWorkspacePage() {
                                   <Eye className="h-4 w-4" />
                                 </button>
                               )}
-                              {node.node_type === "file" && (
-                                <>
-                                  <a
-                                    href={`${API_BASE}/nodes/${node.id}/download?access_token=${encodeURIComponent(getToken() || "")}`}
-                                    title={tr("Download", locale)}
-                                    className="rounded p-1.5 text-fg-muted hover:bg-muted hover:text-fg"
-                                  >
-                                    <Download className="h-4 w-4" />
-                                  </a>
-                                  <button type="button" onClick={() => openVersions(node)} title={tr("Version History", locale)} className="rounded p-1.5 text-fg-muted hover:bg-muted hover:text-fg">
-                                    <History className="h-4 w-4" />
-                                  </button>
-                                </>
-                              )}
+                              <button type="button" onClick={() => { setRenameNode(node); setRenameText(node.name); }} title={tr("Rename", locale)} className="rounded p-1.5 text-fg-muted hover:bg-muted hover:text-fg">
+                                <Pencil className="h-4 w-4" />
+                              </button>
+                              <button type="button" onClick={() => openVersions(node, "versions")} title={tr("Version History", locale)} className="rounded p-1.5 text-fg-muted hover:bg-muted hover:text-fg">
+                                <History className="h-4 w-4" />
+                              </button>
                               <button type="button" onClick={() => openShare(node)} title={tr("Share", locale)} className="rounded p-1.5 text-fg-muted hover:bg-muted hover:text-primary">
                                 <Share2 className="h-4 w-4" />
-                              </button>
-                              <button
-                                type="button"
-                                onClick={async () => { await apiFetch(`/nodes/${node.id}/copy`, { method: "POST", body: JSON.stringify({ destination_parent_id: parentId }) }); loadUser(); loadNodes(); notify("Copied"); }}
-                                title={tr("Copy", locale)}
-                                className="rounded p-1.5 text-fg-muted hover:bg-muted hover:text-fg"
-                              >
-                                <Copy className="h-4 w-4" />
                               </button>
                               <button
                                 type="button"
@@ -738,6 +972,34 @@ export default function DriveWorkspacePage() {
         </main>
       </div>
 
+      {/* Right-Click Context Menu */}
+      {ctxMenu && (
+        <div
+          style={{ left: Math.min(ctxMenu.x, window.innerWidth - 200), top: Math.min(ctxMenu.y, window.innerHeight - 240) }}
+          className="fixed z-50 w-48 rounded-xl border border-border bg-card p-1.5 shadow-2xl text-sm"
+        >
+          <button type="button" onClick={() => { ctxMenu.node.node_type === "folder" ? setParentId(ctxMenu.node.id) : openPreview(ctxMenu.node); setCtxMenu(null); }} className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 hover:bg-muted">
+            <Eye className="h-4 w-4 text-primary" /> {tr("Preview", locale)}
+          </button>
+          <button type="button" onClick={() => { setRenameNode(ctxMenu.node); setRenameText(ctxMenu.node.name); setCtxMenu(null); }} className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 hover:bg-muted">
+            <Pencil className="h-4 w-4 text-fg-muted" /> {tr("Rename", locale)}
+          </button>
+          <button type="button" onClick={async () => { await apiFetch(`/nodes/${ctxMenu.node.id}/copy`, { method: "POST", body: JSON.stringify({ destination_parent_id: parentId }) }); loadUser(); loadNodes(); setCtxMenu(null); }} className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 hover:bg-muted">
+            <Copy className="h-4 w-4 text-fg-muted" /> {tr("Copy", locale)}
+          </button>
+          <button type="button" onClick={() => { openShare(ctxMenu.node); setCtxMenu(null); }} className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 hover:bg-muted">
+            <Share2 className="h-4 w-4 text-fg-muted" /> {tr("Share", locale)}
+          </button>
+          <button type="button" onClick={() => { openVersions(ctxMenu.node, "activity"); setCtxMenu(null); }} className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 hover:bg-muted">
+            <Activity className="h-4 w-4 text-fg-muted" /> {tr("Activity", locale)}
+          </button>
+          <div className="my-1 border-t border-border" />
+          <button type="button" onClick={async () => { await apiFetch(`/nodes/${ctxMenu.node.id}`, { method: "DELETE" }); loadNodes(); setCtxMenu(null); }} className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-danger hover:bg-danger-soft">
+            <Trash2 className="h-4 w-4" /> {tr("Move to Trash", locale)}
+          </button>
+        </div>
+      )}
+
       {/* Create Folder / Office Document Modal */}
       {createModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
@@ -751,57 +1013,117 @@ export default function DriveWorkspacePage() {
               required
               value={newName}
               onChange={(e) => setNewName(e.target.value)}
-              placeholder={createModal === "folder" ? "Project Docs" : `Untitled.${createModal}`}
+              placeholder={tr("Name", locale)}
               className="mb-4 h-10 w-full rounded-lg border border-border bg-bg px-3 text-sm text-fg focus:border-primary focus:outline-none"
             />
             <div className="flex justify-end gap-2">
-              <button type="button" onClick={() => setCreateModal(null)} className="h-9 rounded-lg border border-border px-4 text-sm">
-                {tr("Cancel", locale)}
-              </button>
-              <button type="submit" className="h-9 rounded-lg bg-primary px-4 text-sm font-semibold text-primary-fg">
-                {tr("Create", locale)}
-              </button>
+              <button type="button" onClick={() => setCreateModal(null)} className="h-9 rounded-lg border border-border px-4 text-sm">{tr("Cancel", locale)}</button>
+              <button type="submit" className="h-9 rounded-lg bg-primary px-4 text-sm font-semibold text-primary-fg">{tr("Create", locale)}</button>
             </div>
           </form>
         </div>
       )}
 
-      {/* Version History Drawer */}
+      {/* Rename Modal (F2) */}
+      {renameNode && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+          <form onSubmit={handleRenameSubmit} className="w-full max-w-md rounded-2xl border border-border bg-card p-6 shadow-xl">
+            <h2 className="mb-4 text-lg font-bold text-fg khmer-safe">{tr("Rename Item", locale)}</h2>
+            <input
+              type="text"
+              autoFocus
+              required
+              value={renameText}
+              onChange={(e) => setRenameText(e.target.value)}
+              className="mb-4 h-10 w-full rounded-lg border border-border bg-bg px-3 text-sm text-fg focus:border-primary focus:outline-none"
+            />
+            <div className="flex justify-end gap-2">
+              <button type="button" onClick={() => setRenameNode(null)} className="h-9 rounded-lg border border-border px-4 text-sm">{tr("Cancel", locale)}</button>
+              <button type="submit" className="h-9 rounded-lg bg-primary px-4 text-sm font-semibold text-primary-fg">{tr("Save", locale)}</button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Version History & Per-File Activity Drawer */}
       {versionNode && (
         <div className="fixed inset-0 z-50 flex justify-end bg-black/40">
           <div className="flex h-full w-full max-w-md flex-col border-l border-border bg-card p-6 shadow-2xl">
-            <div className="mb-4 flex items-center justify-between">
-              <h2 className="text-lg font-bold text-fg khmer-safe">{tr("Version History", locale)}</h2>
-              <button type="button" onClick={() => setVersionNode(null)} className="rounded p-1 hover:bg-muted">
-                <X className="h-5 w-5" />
+            <div className="mb-3 flex items-center justify-between">
+              <h2 className="truncate text-lg font-bold text-fg">{versionNode.name}</h2>
+              <button type="button" onClick={() => setVersionNode(null)} className="rounded p-1 hover:bg-muted"><X className="h-5 w-5" /></button>
+            </div>
+            <div className="mb-4 flex gap-2 border-b border-border pb-2">
+              <button type="button" onClick={() => setDrawerTab("versions")} className={`rounded-lg px-3 py-1.5 text-xs font-semibold ${drawerTab === "versions" ? "bg-accent text-primary" : "text-fg-muted hover:bg-muted"}`}>
+                {tr("Version History", locale)}
+              </button>
+              <button type="button" onClick={() => setDrawerTab("activity")} className={`rounded-lg px-3 py-1.5 text-xs font-semibold ${drawerTab === "activity" ? "bg-accent text-primary" : "text-fg-muted hover:bg-muted"}`}>
+                {tr("Activity", locale)}
               </button>
             </div>
-            <p className="mb-4 truncate text-sm text-fg-muted">{versionNode.name}</p>
             <div className="flex-1 space-y-2.5 overflow-y-auto">
-              {versions.map((v) => (
-                <div key={v.id} className="rounded-xl border border-border bg-bg p-3.5">
-                  <div className="flex items-center justify-between">
-                    <span className="font-semibold text-fg tabular-nums">
-                      v{v.version_number} {v.is_current && <span className="ml-1 rounded bg-success-soft px-1.5 py-0.5 text-[10px] text-success">CURRENT</span>}
-                    </span>
-                    <span className="text-xs text-fg-muted tabular-nums">{formatBytes(v.size_bytes)}</span>
+              {drawerTab === "versions" ? (
+                versions.map((v) => (
+                  <div key={v.id} className="rounded-xl border border-border bg-bg p-3.5">
+                    <div className="flex items-center justify-between">
+                      <span className="font-semibold text-fg tabular-nums">
+                        v{v.version_number} {v.is_current && <span className="ml-1 rounded bg-success-soft px-1.5 py-0.5 text-[10px] text-success">CURRENT</span>}
+                      </span>
+                      <span className="text-xs text-fg-muted tabular-nums">{formatBytes(v.size_bytes)}</span>
+                    </div>
+                    <p className="mt-1 text-xs text-fg-muted">{v.created_by_name} • {v.source_trigger} • {new Date(v.created_at).toLocaleString()}</p>
+                    {!v.is_current && (
+                      <button type="button" onClick={() => restoreVersion(versionNode.id, v.id)} className="mt-2 rounded-md border border-border bg-card px-2.5 py-1 text-xs font-medium text-primary hover:bg-accent">
+                        {tr("Restore", locale)}
+                      </button>
+                    )}
                   </div>
-                  <p className="mt-1 text-xs text-fg-muted">
-                    {v.created_by_name} • {v.source_trigger} • {new Date(v.created_at).toLocaleString()}
-                  </p>
-                  {!v.is_current && (
-                    <button
-                      type="button"
-                      onClick={() => restoreVersion(versionNode.id, v.id)}
-                      className="mt-2 rounded-md border border-border bg-card px-2.5 py-1 text-xs font-medium text-primary hover:bg-accent"
-                    >
-                      {tr("Restore", locale)}
-                    </button>
-                  )}
-                </div>
-              ))}
+                ))
+              ) : (
+                activities.map((a) => (
+                  <div key={a.id} className="rounded-xl border border-border bg-bg p-3 text-xs">
+                    <p className="font-mono font-semibold text-primary">{a.action}</p>
+                    <p className="mt-1 text-fg-muted">{a.actor_name} • {new Date(a.created_at).toLocaleString()}</p>
+                  </div>
+                ))
+              )}
             </div>
           </div>
+        </div>
+      )}
+
+      {/* TOTP 2FA Security Modal */}
+      {twoFaOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+          <form onSubmit={handleToggle2fa} className="w-full max-w-md rounded-2xl border border-border bg-card p-6 shadow-xl space-y-4">
+            <div className="flex items-center justify-between">
+              <h2 className="text-lg font-bold text-fg khmer-safe">{tr("Two-Factor Auth (2FA)", locale)}</h2>
+              <button type="button" onClick={() => setTwoFaOpen(false)} className="rounded p-1 hover:bg-muted"><X className="h-5 w-5" /></button>
+            </div>
+            {!user.totp_enabled && totpSecret && (
+              <div className="rounded-xl border border-border bg-muted/60 p-3 text-xs space-y-1.5">
+                <p className="font-semibold text-fg">Add to Google / Microsoft Authenticator:</p>
+                <p className="font-mono break-all text-primary">{totpSecret}</p>
+                <p className="truncate text-[10px] text-fg-muted">{totpUri}</p>
+              </div>
+            )}
+            <input
+              type="text"
+              inputMode="numeric"
+              maxLength={6}
+              required
+              value={totpCode}
+              onChange={(e) => setTotpCode(e.target.value)}
+              placeholder={tr("6-Digit Authenticator Code", locale)}
+              className="h-10 w-full rounded-lg border border-border bg-bg px-3 text-sm tracking-widest"
+            />
+            <div className="flex justify-end gap-2">
+              <button type="button" onClick={() => setTwoFaOpen(false)} className="h-9 rounded-lg border border-border px-4 text-sm">{tr("Cancel", locale)}</button>
+              <button type="submit" className="h-9 rounded-lg bg-primary px-4 text-sm font-semibold text-primary-fg">
+                {user.totp_enabled ? tr("Disable 2FA", locale) : tr("Enable 2FA", locale)}
+              </button>
+            </div>
+          </form>
         </div>
       )}
 
@@ -829,49 +1151,27 @@ export default function DriveWorkspacePage() {
               </select>
               <button type="submit" className="h-9 rounded-lg bg-primary px-3 text-sm font-semibold text-primary-fg">{tr("Share", locale)}</button>
             </form>
-
             {shareInfo.permissions.length > 0 && (
               <div className="space-y-1.5">
                 {shareInfo.permissions.map((p) => (
                   <div key={p.id} className="flex items-center justify-between rounded-lg bg-muted/60 px-3 py-2 text-xs">
                     <span><strong>{p.grantee_name}</strong> ({p.permission_level})</span>
-                    <button
-                      type="button"
-                      onClick={async () => { await apiFetch(`/nodes/${shareNode.id}/permissions/${p.id}`, { method: "DELETE" }); openShare(shareNode); }}
-                      className="text-danger hover:underline"
-                    >
-                      Revoke
-                    </button>
+                    <button type="button" onClick={async () => { await apiFetch(`/nodes/${shareNode.id}/permissions/${p.id}`, { method: "DELETE" }); openShare(shareNode); }} className="text-danger hover:underline">Revoke</button>
                   </div>
                 ))}
               </div>
             )}
-
             <div className="border-t border-border pt-3 space-y-2">
               <div className="flex gap-2">
-                <input
-                  type="password"
-                  value={linkPassword}
-                  onChange={(e) => setLinkPassword(e.target.value)}
-                  placeholder={tr("Optional Password", locale)}
-                  className="h-9 flex-1 rounded-lg border border-border bg-bg px-3 text-sm"
-                />
+                <input type="password" value={linkPassword} onChange={(e) => setLinkPassword(e.target.value)} placeholder={tr("Optional Password", locale)} className="h-9 flex-1 rounded-lg border border-border bg-bg px-3 text-sm" />
                 <button type="button" onClick={createShareLink} className="flex h-9 items-center gap-1.5 rounded-lg border border-border px-3 text-sm font-medium hover:bg-muted">
-                  <Link2 className="h-4 w-4" />
-                  {tr("Create Share Link", locale)}
+                  <Link2 className="h-4 w-4" /> {tr("Create Share Link", locale)}
                 </button>
               </div>
               {shareInfo.links.map((lk) => (
                 <div key={lk.id} className="flex items-center justify-between rounded-lg border border-border bg-bg px-3 py-2 text-xs">
                   <span className="truncate font-mono">/s/{lk.token.slice(0, 16)}... ({lk.permission_level})</span>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      navigator.clipboard?.writeText(`${window.location.origin}/s/${lk.token}`);
-                      notify("Share link copied to clipboard");
-                    }}
-                    className="font-semibold text-primary hover:underline"
-                  >
+                  <button type="button" onClick={() => { navigator.clipboard?.writeText(`${window.location.origin}/s/${lk.token}`); notify("Share link copied"); }} className="font-semibold text-primary hover:underline">
                     {tr("Copy Link", locale)}
                   </button>
                 </div>
@@ -881,26 +1181,24 @@ export default function DriveWorkspacePage() {
         </div>
       )}
 
-      {/* Native Preview Modal (PDF / Image / Text / Video / Audio) */}
+      {/* Watermarked Preview Modal */}
       {previewNode && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
-          <div className="flex max-h-[85vh] w-full max-w-3xl flex-col rounded-2xl border border-border bg-card shadow-2xl overflow-hidden">
+          <div className="relative flex max-h-[85vh] w-full max-w-3xl flex-col rounded-2xl border border-border bg-card shadow-2xl overflow-hidden">
             <div className="flex items-center justify-between border-b border-border px-5 py-3">
               <span className="truncate font-semibold text-fg">{previewNode.name}</span>
               <button type="button" onClick={() => setPreviewNode(null)} className="rounded p-1 hover:bg-muted"><X className="h-5 w-5" /></button>
             </div>
-            <div className="flex-1 overflow-auto p-5 bg-bg">
+            <div className="relative flex-1 overflow-auto p-5 bg-bg">
+              {previewNode.effective_role === "viewer" && (
+                <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center overflow-hidden opacity-15 select-none">
+                  <span className="-rotate-30 text-2xl font-bold tracking-widest text-fg">{user.email} • CONFIDENTIAL</span>
+                </div>
+              )}
               {previewNode.mime_type.startsWith("image/") ? (
-                <img
-                  src={`${API_BASE}/nodes/${previewNode.id}/download?disposition=inline&access_token=${encodeURIComponent(getToken() || "")}`}
-                  alt={previewNode.name}
-                  className="mx-auto max-h-[65vh] rounded-lg"
-                />
+                <img src={`${API_BASE}/nodes/${previewNode.id}/download?disposition=inline&access_token=${encodeURIComponent(getToken() || "")}`} alt={previewNode.name} className="mx-auto max-h-[65vh] rounded-lg" />
               ) : previewNode.mime_type === "application/pdf" ? (
-                <iframe
-                  src={`${API_BASE}/nodes/${previewNode.id}/download?disposition=inline&access_token=${encodeURIComponent(getToken() || "")}`}
-                  className="h-[65vh] w-full rounded-lg border border-border"
-                />
+                <iframe src={`${API_BASE}/nodes/${previewNode.id}/download?disposition=inline&access_token=${encodeURIComponent(getToken() || "")}`} className="h-[65vh] w-full rounded-lg border border-border" />
               ) : previewNode.mime_type.startsWith("video/") ? (
                 <video controls className="mx-auto max-h-[65vh] rounded-lg" src={`${API_BASE}/nodes/${previewNode.id}/download?disposition=inline&access_token=${encodeURIComponent(getToken() || "")}`} />
               ) : previewNode.mime_type.startsWith("audio/") ? (
@@ -910,12 +1208,8 @@ export default function DriveWorkspacePage() {
               ) : (
                 <div className="py-12 text-center text-sm text-fg-muted">
                   <p className="mb-3">{previewNode.mime_type} ({formatBytes(previewNode.size_bytes)})</p>
-                  <a
-                    href={`${API_BASE}/nodes/${previewNode.id}/download?access_token=${encodeURIComponent(getToken() || "")}`}
-                    className="inline-flex items-center gap-2 rounded-lg bg-primary px-4 py-2 font-semibold text-primary-fg"
-                  >
-                    <Download className="h-4 w-4" />
-                    {tr("Download", locale)}
+                  <a href={`${API_BASE}/nodes/${previewNode.id}/download?access_token=${encodeURIComponent(getToken() || "")}`} className="inline-flex items-center gap-2 rounded-lg bg-primary px-4 py-2 font-semibold text-primary-fg">
+                    <Download className="h-4 w-4" /> {tr("Download", locale)}
                   </a>
                 </div>
               )}

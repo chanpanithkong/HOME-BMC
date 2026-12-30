@@ -66,6 +66,22 @@ MESSAGES: dict[str, dict[str, str]] = {
         "en": "Refresh token reuse detected. All sessions have been revoked.",
         "km": "រកឃើញការប្រើប្រាស់ Token ឡើងវិញ។ សម័យទាំងអស់ត្រូវបានដកហូត។",
     },
+    "ERR_MALWARE_DETECTED": {
+        "en": "Upload rejected: malware or virus signature detected.",
+        "km": "ការផ្ទុកឡើងត្រូវបានបដិសេធ៖ រកឃើញមេរោគ ឬហត្ថលេខាមេរោគក្នុងឯកសារ។",
+    },
+    "ERR_SSO_DISABLED": {
+        "en": "External LDAP/OIDC authentication is not enabled.",
+        "km": "ការចូលប្រព័ន្ធតាម LDAP/OIDC មិនត្រូវបានបើកដំណើរការទេ។",
+    },
+    "ERR_TOTP_REQUIRED": {
+        "en": "Two-factor authentication code is required.",
+        "km": "តម្រូវឱ្យបញ្ចូលលេខកូដផ្ទៀងផ្ទាត់ ២ ជំហាន (2FA)។",
+    },
+    "ERR_INVALID_TOTP": {
+        "en": "Invalid two-factor authentication code.",
+        "km": "លេខកូដផ្ទៀងផ្ទាត់ ២ ជំហានមិនត្រឹមត្រូវទេ។",
+    },
 }
 
 

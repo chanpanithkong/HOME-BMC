@@ -154,4 +154,89 @@ def create_blank_ooxml(doc_type: str, title: str = "Untitled") -> tuple[bytes, s
     raise ValueError(f"Unsupported office type: {doc_type}")
 
 
+def extract_searchable_text(filename: str, data: bytes, max_chars: int = 50000) -> str:
+    """Extract full-text searchable content from .docx, .xlsx, .pptx, .pdf, and plain text files."""
+    if not data:
+        return ""
+    ext = filename.rsplit(".", 1)[1].lower() if "." in filename else ""
+    try:
+        if ext in ("txt", "md", "csv", "json", "yaml", "yml", "xml", "log"):
+            return data[:max_chars].decode("utf-8", errors="ignore")
+        if ext == "docx":
+            import docx as py_docx
+
+            d = py_docx.Document(io.BytesIO(data))
+            parts = [p.text for p in d.paragraphs if p.text]
+            for tbl in d.tables:
+                for row in tbl.rows:
+                    parts.append(" ".join(c.text.strip() for c in row.cells if c.text.strip()))
+            return "\n".join(parts)[:max_chars]
+        if ext == "xlsx":
+            import openpyxl
+
+            wb = openpyxl.load_workbook(io.BytesIO(data), read_only=True, data_only=True)
+            parts = []
+            for ws in wb.worksheets:
+                for row in ws.iter_rows(values_only=True):
+                    vals = [str(v) for v in row if v is not None]
+                    if vals:
+                        parts.append(" ".join(vals))
+            return "\n".join(parts)[:max_chars]
+        if ext == "pptx":
+            from pptx import Presentation
+
+            prs = Presentation(io.BytesIO(data))
+            parts = []
+            for slide in prs.slides:
+                for shape in slide.shapes:
+                    if hasattr(shape, "text") and shape.text:
+                        parts.append(shape.text)
+            return "\n".join(parts)[:max_chars]
+        if ext == "pdf":
+            from pypdf import PdfReader
+
+            reader = PdfReader(io.BytesIO(data))
+            parts = [(pg.extract_text() or "") for pg in reader.pages[:40]]
+            return "\n".join(parts)[:max_chars]
+    except Exception:
+        return ""
+    return ""
+
+
+async def store_deduplicated_blob(db, owner_id: str, node_id: str, version_id: str, data: bytes, mime_type: str) -> tuple[str, str, bool]:
+    """Content-addressed deduplication: reuse existing MinIO blob if SHA-256 matches (returns key, digest, deduplicated)."""
+    from sqlalchemy import select
+    from app.models.models import StorageBlob
+
+    settings = get_settings()
+    digest = sha256_hex(data)
+    res = await db.execute(select(StorageBlob).where(StorageBlob.sha256_hash == digest))
+    existing = res.scalar_one_or_none()
+    if existing:
+        existing.ref_count += 1
+        return existing.minio_object_key, digest, True
+
+    obj_key = storage_service.build_blob_key(owner_id, node_id, version_id)
+    storage_service.put_bytes(settings.MINIO_BUCKET_BLOBS, obj_key, data, mime_type)
+    db.add(StorageBlob(sha256_hash=digest, minio_object_key=obj_key, size_bytes=len(data), ref_count=1))
+    return obj_key, digest, False
+
+
+async def release_deduplicated_blob(db, sha256_hash: str, fallback_key: str) -> None:
+    """Decrement ref_count and only purge MinIO blob when no versions reference it."""
+    from sqlalchemy import select
+    from app.models.models import StorageBlob
+
+    settings = get_settings()
+    res = await db.execute(select(StorageBlob).where(StorageBlob.sha256_hash == sha256_hash))
+    blob = res.scalar_one_or_none()
+    if blob:
+        blob.ref_count -= 1
+        if blob.ref_count <= 0:
+            storage_service.delete_object(settings.MINIO_BUCKET_BLOBS, blob.minio_object_key)
+            await db.delete(blob)
+    else:
+        storage_service.delete_object(settings.MINIO_BUCKET_BLOBS, fallback_key)
+
+
 storage_service = StorageService()

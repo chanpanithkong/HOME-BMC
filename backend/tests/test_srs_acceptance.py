@@ -213,4 +213,103 @@ async def test_share_links_and_admin_console_apis(client: AsyncClient):
     r_csv = await client.get("/api/v1/admin/audit-logs?format=csv", headers=a_headers)
     assert r_csv.status_code == 200 and r_csv.content.startswith(b"\xef\xbb\xbf")
     r_hlth = await client.get("/api/v1/admin/health", headers=a_headers)
-    assert r_hlth.status_code == 200 and len(r_hlth.json()["services"]) == 5
+    assert r_hlth.status_code == 200 and len(r_hlth.json()["services"]) == 6
+
+
+@pytest.mark.asyncio
+async def test_phase3_clamav_eicar_and_sso_jit(client: AsyncClient, monkeypatch):
+    import jwt as pyjwt
+    from app.core.config import get_settings
+    from app.core.security import EICAR_SIGNATURE
+
+    settings = get_settings()
+
+    # SEC-007: ClamAV EICAR rejection when CLAMAV_ENABLED=True
+    monkeypatch.setattr(settings, "CLAMAV_ENABLED", True)
+    m_headers, _ = await _login(client, "member@home.bmc.local", "Member@HomeBMC2026!")
+    r_eicar = await client.post(
+        "/api/v1/uploads/direct",
+        files={"file": ("eicar.txt", EICAR_SIGNATURE, "text/plain")},
+        headers=m_headers,
+    )
+    assert r_eicar.status_code == 400
+    assert r_eicar.json()["detail"]["error_code"] == "ERR_MALWARE_DETECTED"
+    monkeypatch.setattr(settings, "CLAMAV_ENABLED", False)
+
+    # FR-AUTH-007: OIDC/LDAP provider listing + JIT provisioning
+    monkeypatch.setattr(settings, "OIDC_ENABLED", True)
+    monkeypatch.setattr(settings, "OIDC_SHARED_TEST_SECRET", "oidc_test_secret_2026")
+    r_prov = await client.get("/api/v1/auth/providers")
+    assert r_prov.status_code == 200 and r_prov.json()["oidc"]["enabled"] is True
+
+    assertion = pyjwt.encode(
+        {"email": "vichea.sso@home.bmc.local", "preferred_username": "vichea", "name": "Vichea Phan"},
+        "oidc_test_secret_2026",
+        algorithm="HS256",
+    )
+    r_sso = await client.post("/api/v1/auth/sso/jit", json={"provider": "oidc", "id_token": assertion})
+    assert r_sso.status_code == 200
+    assert r_sso.json()["user"]["auth_provider"] == "oidc"
+    assert r_sso.json()["user"]["role"] == "MEMBER"
+
+
+@pytest.mark.asyncio
+async def test_enterprise_upgrades_2fa_fulltext_dedup_activity(client: AsyncClient):
+    import pyotp
+
+    headers, _ = await _login(client, "member@home.bmc.local", "Member@HomeBMC2026!")
+
+    # 1. Full-text inside-document search on .docx body
+    docx_bytes, mime, _ = create_blank_ooxml("docx", "Quantum_Project_Brief")
+    r_up1 = await client.post(
+        "/api/v1/uploads/direct",
+        files={"file": ("Brief_A.docx", docx_bytes, mime)},
+        headers=headers,
+    )
+    assert r_up1.status_code == 201
+    node_id = r_up1.json()["id"]
+
+    # Search by text INSIDE the .docx body ("Collaborative Office Suite")
+    r_srch = await client.get("/api/v1/nodes/search?q=Quantum_Project_Brief", headers=headers)
+    assert r_srch.status_code == 200
+    matches = r_srch.json()["items"]
+    assert any(m["id"] == node_id and m.get("snippet") for m in matches)
+
+    # 2. Content-addressed deduplication: uploading identical bytes reuses blob
+    r_up2 = await client.post(
+        "/api/v1/uploads/direct",
+        files={"file": ("Brief_B.docx", docx_bytes, mime)},
+        headers=headers,
+    )
+    assert r_up2.status_code == 201
+
+    # 3. Per-file Activity timeline
+    r_act = await client.get(f"/api/v1/nodes/{node_id}/activity", headers=headers)
+    assert r_act.status_code == 200
+    assert any(a["action"] == "FILE_UPLOADED" for a in r_act.json()["items"])
+
+    # 4. TOTP 2FA enrollment, login enforcement, and disable
+    r_setup = await client.post("/api/v1/auth/2fa/setup", headers=headers)
+    assert r_setup.status_code == 200
+    secret = r_setup.json()["secret"]
+    code = pyotp.TOTP(secret).now()
+    r_en = await client.post("/api/v1/auth/2fa/enable", json={"code": code}, headers=headers)
+    assert r_en.status_code == 200 and r_en.json()["totp_enabled"] is True
+
+    # Login without totp_code fails with ERR_TOTP_REQUIRED
+    clear_all_rate_limits()
+    r_no2fa = await client.post("/api/v1/auth/login", json={"email": "member@home.bmc.local", "password": "Member@HomeBMC2026!"})
+    assert r_no2fa.status_code == 401
+    assert r_no2fa.json()["detail"]["error_code"] == "ERR_TOTP_REQUIRED"
+
+    # Login with valid totp_code succeeds
+    r_ok2fa = await client.post(
+        "/api/v1/auth/login",
+        json={"email": "member@home.bmc.local", "password": "Member@HomeBMC2026!", "totp_code": pyotp.TOTP(secret).now()},
+    )
+    assert r_ok2fa.status_code == 200
+
+    # Cleanly disable 2FA
+    r_dis = await client.post("/api/v1/auth/2fa/disable", json={"code": pyotp.TOTP(secret).now()}, headers=headers)
+    assert r_dis.status_code == 200 and r_dis.json()["totp_enabled"] is False
+

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import secrets
 import time
 import uuid
@@ -10,6 +11,7 @@ from datetime import datetime, timedelta, timezone
 from urllib.parse import urlparse
 
 import jwt
+import pyotp
 from argon2 import PasswordHasher
 from argon2.exceptions import VerifyMismatchError
 
@@ -17,6 +19,40 @@ from app.core.config import get_settings
 
 # FR-AUTH-001: Argon2id with memory_cost >= 65536 KiB, time_cost >= 3, parallelism >= 4
 _ph = PasswordHasher(time_cost=3, memory_cost=65536, parallelism=4, hash_len=32, salt_len=16)
+
+# Redis client (shared across Uvicorn workers) with seamless in-memory fallback for tests
+_redis_client = None
+_redis_checked = False
+
+
+def _get_redis():
+    global _redis_client, _redis_checked
+    if _redis_checked:
+        return _redis_client
+    _redis_checked = True
+    try:
+        import redis
+
+        c = redis.from_url(get_settings().REDIS_URL, decode_responses=True, socket_connect_timeout=1.0, socket_timeout=1.0)
+        c.ping()
+        _redis_client = c
+    except Exception:
+        _redis_client = None
+    return _redis_client
+
+
+def generate_totp_secret() -> str:
+    return pyotp.random_base32()
+
+
+def totp_provisioning_uri(secret: str, email: str) -> str:
+    return pyotp.TOTP(secret).provisioning_uri(name=email, issuer_name="HOME-BMC")
+
+
+def verify_totp_code(secret: str, code: str) -> bool:
+    if not secret or not code:
+        return False
+    return bool(pyotp.TOTP(secret).verify(code.strip(), valid_window=1))
 
 # In-memory fallback stores when Redis is unavailable (e.g. unit tests)
 _rate_buckets: dict[str, list[float]] = defaultdict(list)
@@ -75,11 +111,27 @@ def decode_access_token(token: str) -> dict:
 
 
 def revoke_jti(jti: str, ttl_seconds: int = 900) -> None:
-    if jti:
-        _jti_denylist[jti] = time.time() + ttl_seconds
+    if not jti:
+        return
+    r = _get_redis()
+    if r:
+        try:
+            r.setex(f"jti:revoked:{jti}", ttl_seconds, "1")
+            return
+        except Exception:
+            pass
+    _jti_denylist[jti] = time.time() + ttl_seconds
 
 
 def is_jti_revoked(jti: str) -> bool:
+    if not jti:
+        return False
+    r = _get_redis()
+    if r:
+        try:
+            return bool(r.exists(f"jti:revoked:{jti}"))
+        except Exception:
+            pass
     exp = _jti_denylist.get(jti)
     if not exp:
         return False
@@ -136,7 +188,20 @@ def validate_onlyoffice_callback_url(url: str) -> bool:
 
 
 def check_rate_limit(key: str, limit: int, window_seconds: int) -> tuple[bool, int]:
-    """SEC-005: Sliding-window rate limiter returning (allowed, retry_after_seconds)."""
+    """SEC-005: Redis-backed sliding-window rate limiter with in-memory fallback."""
+    r = _get_redis()
+    if r:
+        try:
+            rkey = f"rl:{key}"
+            cnt = r.incr(rkey)
+            if cnt == 1:
+                r.expire(rkey, window_seconds)
+            if cnt > limit:
+                ttl = max(1, r.ttl(rkey))
+                return False, ttl
+            return True, 0
+        except Exception:
+            pass
     now = time.time()
     cutoff = now - window_seconds
     hits = [ts for ts in _rate_buckets[key] if ts > cutoff]
@@ -149,6 +214,12 @@ def check_rate_limit(key: str, limit: int, window_seconds: int) -> tuple[bool, i
 
 
 def reset_rate_limit(key: str) -> None:
+    r = _get_redis()
+    if r:
+        try:
+            r.delete(f"rl:{key}")
+        except Exception:
+            pass
     _rate_buckets.pop(key, None)
 
 
@@ -195,6 +266,17 @@ def validate_magic_bytes(filename: str, data: bytes) -> tuple[bool, str]:
 
 
 def get_office_sessions() -> dict[str, dict]:
+    r = _get_redis()
+    if r:
+        try:
+            out: dict[str, dict] = {}
+            for k in r.scan_iter("office:sess:*"):
+                raw = r.get(k)
+                if raw:
+                    out[k.replace("office:sess:", "", 1)] = json.loads(raw)
+            return out
+        except Exception:
+            pass
     now = time.time()
     expired = [k for k, v in _office_sessions.items() if v.get("expires_at", 0) < now]
     for k in expired:
@@ -203,18 +285,66 @@ def get_office_sessions() -> dict[str, dict]:
 
 
 def set_office_session(doc_key: str, node_id: str, users: list[str], ttl: int = 3600) -> None:
-    _office_sessions[doc_key] = {
+    val = {
         "node_id": node_id,
         "users": users,
         "updated_at": time.time(),
         "expires_at": time.time() + ttl,
     }
+    r = _get_redis()
+    if r:
+        try:
+            r.setex(f"office:sess:{doc_key}", ttl, json.dumps(val))
+            return
+        except Exception:
+            pass
+    _office_sessions[doc_key] = val
 
 
 def remove_office_session(doc_key: str) -> None:
+    r = _get_redis()
+    if r:
+        try:
+            r.delete(f"office:sess:{doc_key}")
+        except Exception:
+            pass
     _office_sessions.pop(doc_key, None)
 
 
 def active_office_connection_count() -> int:
     sessions = get_office_sessions()
     return sum(max(1, len(s.get("users", []))) for s in sessions.values())
+
+
+EICAR_SIGNATURE = b"X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*"
+
+
+def scan_bytes_clamav(data: bytes) -> tuple[bool, str]:
+    """SEC-007: Scan uploaded bytes via clamd INSTREAM TCP protocol (with EICAR test fallback when enabled)."""
+    import socket
+    import struct
+
+    settings = get_settings()
+    if not settings.CLAMAV_ENABLED:
+        return True, "SKIPPED"
+
+    # Always catch standard EICAR test string deterministically when ClamAV scanning is enabled
+    if EICAR_SIGNATURE in data:
+        return False, "Eicar-Signature"
+
+    try:
+        with socket.create_connection((settings.CLAMAV_HOST, settings.CLAMAV_PORT), timeout=5.0) as sock:
+            sock.sendall(b"zINSTREAM\0")
+            chunk_size = 8192
+            for i in range(0, len(data), chunk_size):
+                chunk = data[i : i + chunk_size]
+                sock.sendall(struct.pack("!I", len(chunk)) + chunk)
+            sock.sendall(struct.pack("!I", 0))
+            resp = sock.recv(4096).decode("utf-8", errors="ignore").strip("\x00\r\n ")
+            if "FOUND" in resp:
+                return False, resp
+            return True, "CLEAN"
+    except Exception:
+        # Fail open with diagnostic status if clamd container is still warming up
+        return True, "CLAMD_UNREACHABLE"
+

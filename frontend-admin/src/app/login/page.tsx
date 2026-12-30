@@ -12,6 +12,8 @@ export default function AdminLoginPage() {
   const [locale, setLocale] = useState<Locale>("en");
   const [email, setEmail] = useState("admin@home.bmc.local");
   const [password, setPassword] = useState("Admin@HomeBMC2026!");
+  const [totpCode, setTotpCode] = useState("");
+  const [needsTotp, setNeedsTotp] = useState(false);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
 
@@ -31,7 +33,7 @@ export default function AdminLoginPage() {
     try {
       const data = await adminFetch<{ access_token: string; user: AdminUser }>("/auth/login", {
         method: "POST",
-        body: JSON.stringify({ email, password }),
+        body: JSON.stringify({ email, password, totp_code: totpCode || undefined }),
       });
       if (!["SUPER_ADMIN", "TEAM_MANAGER"].includes(data.user.role)) {
         setError(tr("Access denied: Administrator privileges required.", locale));
@@ -41,7 +43,9 @@ export default function AdminLoginPage() {
       setAdminToken(data.access_token);
       router.replace("/");
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Sign in failed");
+      const msg = err instanceof Error ? err.message : "Sign in failed";
+      if (msg.toLowerCase().includes("two-factor") || msg.includes("2FA")) setNeedsTotp(true);
+      setError(msg);
     } finally {
       setLoading(false);
     }
@@ -80,6 +84,20 @@ export default function AdminLoginPage() {
               <input type="password" required value={password} onChange={(e) => setPassword(e.target.value)} className="h-10 w-full rounded-lg border border-border bg-bg pl-9 pr-3 text-sm" />
             </div>
           </div>
+          {needsTotp && (
+            <div>
+              <label className="mb-1.5 block text-sm font-medium text-fg khmer-safe">{tr("6-Digit Authenticator Code", locale)}</label>
+              <input
+                type="text"
+                inputMode="numeric"
+                maxLength={6}
+                required
+                value={totpCode}
+                onChange={(e) => setTotpCode(e.target.value)}
+                className="h-10 w-full rounded-lg border border-border bg-bg px-3 text-sm tracking-widest"
+              />
+            </div>
+          )}
           <button type="submit" disabled={loading} className="h-10 w-full rounded-lg bg-primary text-sm font-semibold text-primary-fg disabled:opacity-60">
             {tr("Sign In", locale)}
           </button>

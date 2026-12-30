@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, Request, Response
+from fastapi import FastAPI, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import text
 
@@ -11,6 +11,7 @@ from app.api.v1 import admin, auth, nodes, office, shares, versions
 from app.core.config import get_settings
 from app.core.database import AsyncSessionLocal, Base, engine
 from app.services.seed import seed_database
+from app.services.ws_hub import ws_hub
 
 
 @asynccontextmanager
@@ -66,6 +67,16 @@ async def health_ready():
     async with AsyncSessionLocal() as db:
         await db.execute(text("SELECT 1"))
     return {"status": "ready", "service": settings.APP_NAME}
+
+
+@app.websocket("/ws/notifications")
+async def ws_notifications(websocket: WebSocket):
+    await ws_hub.connect(websocket)
+    try:
+        while True:
+            await websocket.receive_text()
+    except WebSocketDisconnect:
+        ws_hub.disconnect(websocket)
 
 
 # Register v1 API routers

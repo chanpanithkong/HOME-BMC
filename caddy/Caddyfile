@@ -1,0 +1,74 @@
+# HOME-BMC Production On-Premise Caddyfile
+# Supports Air-Gapped LAN (tls internal) OR Zero-Public-IP Let's Encrypt DNS-01 (Cloudflare/Route53)
+
+drive.home.internal {
+    # For Air-Gapped LAN / Internal CA, keep `tls internal`.
+    # For Tailscale/WireGuard with a real private domain & zero open ports, switch to DNS-01:
+    # tls {
+    #     dns cloudflare {env.CF_API_TOKEN}
+    # }
+    tls internal
+
+    encode zstd gzip
+
+    header {
+        Strict-Transport-Security "max-age=31536000; includeSubDomains"
+        X-Content-Type-Options "nosniff"
+        Referrer-Policy "strict-origin-when-cross-origin"
+    }
+
+    handle /api/* {
+        reverse_proxy backend:8000 {
+            flush_interval -1
+        }
+    }
+
+    handle /ws/* {
+        reverse_proxy backend:8000
+    }
+
+    handle /health/* {
+        reverse_proxy backend:8000
+    }
+
+    handle_path /onlyoffice/* {
+        reverse_proxy onlyoffice:80 {
+            header_up X-Forwarded-Host {http.request.host}/onlyoffice
+            header_up X-Forwarded-Proto https
+        }
+    }
+
+    handle_path /storage/* {
+        reverse_proxy minio:9000 {
+            header_up Host minio:9000
+            flush_interval -1
+        }
+    }
+
+    handle {
+        reverse_proxy frontend_web:3000
+    }
+}
+
+admin.home.internal {
+    tls internal
+    encode zstd gzip
+
+    header {
+        Strict-Transport-Security "max-age=31536000; includeSubDomains"
+        X-Content-Type-Options "nosniff"
+        X-Frame-Options "DENY"
+    }
+
+    handle /api/* {
+        reverse_proxy backend:8000
+    }
+
+    handle /health/* {
+        reverse_proxy backend:8000
+    }
+
+    handle {
+        reverse_proxy frontend_admin:3001
+    }
+}

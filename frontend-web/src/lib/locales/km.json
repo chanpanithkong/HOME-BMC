@@ -58,5 +58,15 @@
   "Folders": "ថតឯកសារ",
   "Shared Link": "តំណភ្ជាប់ចែករំលែក",
   "Enter password to unlock": "បញ្ចូលពាក្យសម្ងាត់ដើម្បីដោះសោ",
-  "Unlock": "ដោះសោ"
+  "Unlock": "ដោះសោ",
+  "Upload Folder": "ផ្ទុកថតឯកសារឡើង",
+  "Download ZIP": "ទាញយកជា ZIP",
+  "Activity": "សកម្មភាពឯកសារ",
+  "Two-Factor Auth (2FA)": "ការផ្ទៀងផ្ទាត់ ២ ជំហាន (2FA)",
+  "Enable 2FA": "បើកដំណើរការ 2FA",
+  "Disable 2FA": "បិទដំណើរការ 2FA",
+  "6-Digit Authenticator Code": "លេខកូដ ៦ ខ្ទង់ពីកម្មវិធីផ្ទៀងផ្ទាត់",
+  "Rename Item": "ប្តូរឈ្មោះធាតុ",
+  "Selected": "បានជ្រើសរើស",
+  "Clear": "សម្អាត"
 }

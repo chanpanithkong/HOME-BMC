@@ -18,11 +18,14 @@ from app.core.security import (
     check_rate_limit,
     create_access_token,
     generate_secure_token,
+    generate_totp_secret,
     hash_password,
     reset_rate_limit,
     revoke_jti,
     sha256_hex,
+    totp_provisioning_uri,
     verify_password,
+    verify_totp_code,
 )
 from app.models.models import RefreshToken, User
 from app.services.audit_service import write_audit
@@ -34,6 +37,11 @@ REFRESH_COOKIE_NAME = "home_bmc_refresh"
 class LoginRequest(BaseModel):
     email: str
     password: str
+    totp_code: str | None = None
+
+
+class TotpVerifyRequest(BaseModel):
+    code: str
 
 
 class UpdateProfileRequest(BaseModel):
@@ -57,6 +65,7 @@ def _serialize_user(u: User) -> dict:
         "quota_percent": pct,
         "is_active": u.is_active,
         "must_change_password": u.must_change_password,
+        "totp_enabled": u.totp_enabled,
         "auth_provider": u.auth_provider,
         "created_at": u.created_at.isoformat(),
     }
@@ -105,6 +114,12 @@ async def login(payload: LoginRequest, request: Request, response: Response, db:
 
     if not user.is_active:
         raise localized_error("ERR_ACCOUNT_SUSPENDED", 403, request)
+
+    if user.totp_enabled:
+        if not payload.totp_code:
+            raise localized_error("ERR_TOTP_REQUIRED", 401, request)
+        if not verify_totp_code(user.totp_secret or "", payload.totp_code):
+            raise localized_error("ERR_INVALID_TOTP", 401, request)
 
     reset_rate_limit(rate_key)
     access_token, _ = create_access_token(user.id, user.role, user.email)
@@ -299,3 +314,135 @@ async def revoke_session(
     await write_audit(db, action="SESSION_REVOKED", target_type="user", target_id=user.id, actor=user, request=request, metadata={"session_id": session_id})
     await db.commit()
     return {"status": "revoked"}
+
+
+class SsoJitRequest(BaseModel):
+    provider: str  # oidc | ldap
+    id_token: str
+
+
+@router.get("/providers")
+async def list_auth_providers():
+    """FR-AUTH-007: Report enabled local, LAN LDAP/AD, and OIDC SSO providers."""
+    settings = get_settings()
+    return {
+        "local": True,
+        "ldap": {"enabled": settings.LDAP_ENABLED, "url": settings.LDAP_URL if settings.LDAP_ENABLED else None},
+        "oidc": {"enabled": settings.OIDC_ENABLED, "issuer_url": settings.OIDC_ISSUER_URL if settings.OIDC_ENABLED else None},
+    }
+
+
+@router.post("/sso/jit")
+async def sso_jit_login(
+    payload: SsoJitRequest,
+    request: Request,
+    response: Response,
+    db: AsyncSession = Depends(get_db),
+):
+    """FR-AUTH-007: Verify OIDC/LDAP assertion token and Just-In-Time provision MEMBER account."""
+    import jwt as pyjwt
+
+    settings = get_settings()
+    if payload.provider == "oidc" and not settings.OIDC_ENABLED:
+        raise localized_error("ERR_SSO_DISABLED", 403, request)
+    if payload.provider == "ldap" and not settings.LDAP_ENABLED:
+        raise localized_error("ERR_SSO_DISABLED", 403, request)
+
+    verify_key = settings.OIDC_SHARED_TEST_SECRET or settings.OIDC_CLIENT_SECRET or settings.APP_JWT_SECRET
+    try:
+        claims = pyjwt.decode(payload.id_token, verify_key, algorithms=["HS256"])
+    except Exception:
+        raise localized_error("ERR_UNAUTHORIZED", 401, request)
+
+    email = str(claims.get("email", "")).lower().strip()
+    if not email:
+        raise localized_error("ERR_UNAUTHORIZED", 401, request)
+
+    res = await db.execute(select(User).where(User.email == email))
+    user = res.scalar_one_or_none()
+    if not user:
+        username = str(claims.get("preferred_username") or email.split("@")[0]).lower()
+        display_name = str(claims.get("name") or username)
+        user = User(
+            email=email,
+            username=username,
+            display_name=display_name,
+            password_hash=hash_password(generate_secure_token(24)),
+            role="MEMBER",
+            preferred_locale="en",
+            storage_quota_bytes=settings.DEFAULT_USER_QUOTA_BYTES,
+            auth_provider=payload.provider,
+        )
+        db.add(user)
+        await db.flush()
+        await write_audit(db, action="SSO_USER_PROVISIONED", target_type="user", target_id=user.id, actor=user, request=request, metadata={"provider": payload.provider})
+
+    if not user.is_active:
+        raise localized_error("ERR_ACCOUNT_SUSPENDED", 403, request)
+
+    if user.totp_enabled:
+        if not payload.totp_code:
+            raise localized_error("ERR_TOTP_REQUIRED", 401, request)
+        if not verify_totp_code(user.totp_secret or "", payload.totp_code):
+            raise localized_error("ERR_INVALID_TOTP", 401, request)
+
+    access_token, _ = create_access_token(user.id, user.role, user.email)
+    raw_refresh = generate_secure_token(48)
+    rt = RefreshToken(
+        user_id=user.id,
+        token_family_id=str(uuid.uuid4()),
+        token_hash=sha256_hex(raw_refresh),
+        user_agent=(request.headers.get("user-agent") or "")[:290],
+        ip_address=request.headers.get("x-real-ip") or (request.client.host if request.client else ""),
+        expires_at=datetime.now(timezone.utc) + timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS),
+    )
+    db.add(rt)
+    await write_audit(db, action="SSO_LOGIN_SUCCESS", target_type="user", target_id=user.id, actor=user, request=request, metadata={"provider": payload.provider})
+    await db.commit()
+
+    _set_refresh_cookie(response, raw_refresh)
+    return {"access_token": access_token, "token_type": "bearer", "user": _serialize_user(user)}
+
+
+@router.post("/2fa/setup")
+async def setup_2fa(user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+    secret = generate_totp_secret()
+    user.totp_secret = secret
+    await db.commit()
+    return {
+        "secret": secret,
+        "otpauth_uri": totp_provisioning_uri(secret, user.email),
+        "totp_enabled": user.totp_enabled,
+    }
+
+
+@router.post("/2fa/enable")
+async def enable_2fa(
+    payload: TotpVerifyRequest,
+    request: Request,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    if not user.totp_secret or not verify_totp_code(user.totp_secret, payload.code):
+        raise localized_error("ERR_INVALID_TOTP", 400, request)
+    user.totp_enabled = True
+    await write_audit(db, action="TOTP_2FA_ENABLED", target_type="user", target_id=user.id, actor=user, request=request)
+    await db.commit()
+    return {"status": "enabled", "totp_enabled": True}
+
+
+@router.post("/2fa/disable")
+async def disable_2fa(
+    payload: TotpVerifyRequest,
+    request: Request,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    if user.totp_enabled and not verify_totp_code(user.totp_secret or "", payload.code):
+        raise localized_error("ERR_INVALID_TOTP", 400, request)
+    user.totp_enabled = False
+    user.totp_secret = None
+    await write_audit(db, action="TOTP_2FA_DISABLED", target_type="user", target_id=user.id, actor=user, request=request)
+    await db.commit()
+    return {"status": "disabled", "totp_enabled": False}
+

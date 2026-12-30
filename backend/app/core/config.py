@@ -43,6 +43,22 @@ class Settings(BaseSettings):
     BOOTSTRAP_ADMIN_USERNAME: str = "admin"
     BOOTSTRAP_ADMIN_PASSWORD: str = "Admin@HomeBMC2026!"
 
+    # Optional Enterprise Security & Identity (Phase 3)
+    CLAMAV_ENABLED: bool = False
+    CLAMAV_HOST: str = "clamav"
+    CLAMAV_PORT: int = 3310
+
+    LDAP_ENABLED: bool = False
+    LDAP_URL: str = "ldap://ad.corp.internal:389"
+    LDAP_BASE_DN: str = "dc=corp,dc=internal"
+    LDAP_USER_DN_TEMPLATE: str = "uid={username},ou=users,dc=corp,dc=internal"
+
+    OIDC_ENABLED: bool = False
+    OIDC_ISSUER_URL: str = ""
+    OIDC_CLIENT_ID: str = ""
+    OIDC_CLIENT_SECRET: str = ""
+    OIDC_SHARED_TEST_SECRET: str = ""
+
 
 @lru_cache
 def get_settings() -> Settings:

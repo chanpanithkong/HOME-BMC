@@ -29,7 +29,8 @@ from app.core.security import (
 )
 from app.models.models import FileVersion, Node, User
 from app.services.audit_service import write_audit
-from app.services.storage_service import create_blank_ooxml, storage_service
+from app.services.storage_service import create_blank_ooxml, extract_searchable_text, storage_service, store_deduplicated_blob
+from app.services.ws_hub import ws_hub
 
 router = APIRouter(prefix="/office", tags=["Office"])
 
@@ -77,8 +78,7 @@ async def create_office_document(
 
     node_id = str(uuid.uuid4())
     ver_id = str(uuid.uuid4())
-    obj_key = storage_service.build_blob_key(user.id, node_id, ver_id)
-    digest = storage_service.put_bytes(settings.MINIO_BUCKET_BLOBS, obj_key, data, mime)
+    obj_key, digest, _ = await store_deduplicated_blob(db, user.id, node_id, ver_id, data, mime)
 
     node = Node(
         id=node_id,
@@ -89,6 +89,7 @@ async def create_office_document(
         mime_type=mime,
         size_bytes=len(data),
         current_version_id=ver_id,
+        content_text=extract_searchable_text(filename, data),
     )
     ver = FileVersion(
         id=ver_id,
@@ -289,6 +290,7 @@ async def onlyoffice_callback(request: Request, node_id: str = Query(default="")
         node.current_version_id = ver_id
         node.size_bytes = len(new_bytes)
         node.edit_epoch += 1
+        node.content_text = extract_searchable_text(node.name, new_bytes)
         node.updated_at = datetime.now(timezone.utc)
         if owner:
             owner.storage_used_bytes += len(new_bytes)

@@ -12,6 +12,7 @@ export interface AdminUser {
   storage_used_bytes: number;
   quota_percent: number;
   is_active: boolean;
+  totp_enabled?: boolean;
   created_at: string;
 }
 

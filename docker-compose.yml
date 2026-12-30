@@ -90,6 +90,7 @@ services:
     volumes:
       - onlyoffice_data:/var/www/onlyoffice/Data
       - onlyoffice_logs:/var/log/onlyoffice
+      - ./docker/fonts/khmer:/usr/share/fonts/truetype/custom:ro
     networks:
       - edge_net
       - internal_net
@@ -174,6 +175,19 @@ services:
       TZ: ${TZ:-Asia/Phnom_Penh}
     networks:
       - edge_net
+
+  clamav:
+    image: clamav/clamav:stable
+    profiles: ["security"]
+    restart: unless-stopped
+    networks:
+      - internal_net
+    healthcheck:
+      test: ["CMD-SHELL", "clamdcheck.sh || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 90s
 
   nginx:
     image: nginx:1.27-alpine

@@ -48,6 +48,8 @@ class User(Base):
     storage_used_bytes: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     must_change_password: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    totp_secret: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    totp_enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     auth_provider: Mapped[str] = mapped_column(String(32), default="local", nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now, onupdate=_now, nullable=False)
@@ -101,6 +103,7 @@ class Node(Base):
     current_version_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     edit_epoch: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
     thumbnail_key: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    content_text: Mapped[str] = mapped_column(Text, default="", nullable=False)
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True, nullable=True)
     deleted_by: Mapped[str | None] = mapped_column(String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now, nullable=False)
@@ -207,3 +210,14 @@ class RolePermissionOverride(Base):
     module_key: Mapped[str] = mapped_column(String(64), primary_key=True)
     capabilities: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now, onupdate=_now, nullable=False)
+
+
+class StorageBlob(Base):
+    """Content-addressed deduplication table keyed by SHA-256 hash."""
+    __tablename__ = "storage_blobs"
+
+    sha256_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    minio_object_key: Mapped[str] = mapped_column(String(400), nullable=False)
+    size_bytes: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    ref_count: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now, nullable=False)
